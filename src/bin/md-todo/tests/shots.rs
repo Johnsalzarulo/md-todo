@@ -249,6 +249,22 @@ fn screenshots() {
     rig.settle();
     save(&rig, &out.join("tags.png"), false);
 
+    // The priorities, open on a P2 task, with the pointer on "P0".
+    let mut rig = demo("shot-priority", Theme::light(), |_| {});
+    rig.click(725.0, row_y(5));
+    rig.ctx.input.pointer = Some((750.0, row_y(5) + 34.0));
+    rig.settle();
+    save(&rig, &out.join("priority.png"), false);
+
+    // The By Priority view, with a task selected.
+    let mut rig = demo("shot-by-priority", Theme::light(), |_| {});
+    rig.app.set_layout(crate::app::Layout::ByPriority);
+    rig.settle();
+    rig.click(300.0, row_y(2));
+    rig.ctx.input.pointer = None;
+    rig.settle();
+    save(&rig, &out.join("by-priority.png"), false);
+
     // The same list in dark mode, as the window opens.
     let rig = demo("shot-dark", Theme::dark(), |_| {});
     save(&rig, &out.join("dark.png"), true);

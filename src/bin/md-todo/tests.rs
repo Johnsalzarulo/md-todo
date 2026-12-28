@@ -457,8 +457,8 @@ fn the_right_click_menu_acts_on_the_row_under_it() {
     rig.click(200.0, row_y(0));
     rig.right_click(200.0, row_y(2));
     rig.shot("menu");
-    // "Archive" in the menu.
-    rig.click(258.0, 326.0);
+    // "Archive" in the menu, under "Priority" and "Due".
+    rig.click(258.0, 354.0);
     rig.shot("archived");
     assert_eq!(rig.titles(md_todo::List::Archive).last().unwrap(), "Call the dentist");
     assert_eq!(rig.titles(md_todo::List::Todo).len(), 5);
@@ -596,14 +596,49 @@ fn saving_keeps_what_someone_else_changed_meanwhile() {
 /// Run with `cargo test --release --bin md-todo -- --ignored --nocapture`.
 #[test]
 #[ignore = "a timing, not a check"]
-fn ten_thousand_tasks() {
+fn ten_thousand_tasks_by_priority() {
     use std::time::Instant;
 
+    let todo = ten_thousand();
+    let mut rig = Rig::with("big-grouped", |seed| seed.write("todo.md", &todo));
+    let mut time = |what: &str, f: &mut dyn FnMut(&mut Rig)| {
+        let start = Instant::now();
+        f(&mut rig);
+        println!("{what}: {:?}", start.elapsed());
+    };
+    time("view by priority", &mut |rig| view_by_priority(rig));
+    time("one idle frame in that view", &mut |rig| rig.frame());
+    time("100 frames while scrolling that view", &mut |rig| {
+        rig.ctx.input.pointer = Some((500.0, 400.0));
+        for _ in 0..100 {
+            rig.ctx.input.scroll = -400.0;
+            rig.frame();
+        }
+    });
+    time("set a priority in that view", &mut |rig| {
+        rig.click(725.0, row_y(1));
+        rig.click(750.0, row_y(1) + 62.0);
+    });
+    time("bigger text", &mut |rig| rig.shortcut(Shortcut::command('=')));
+    assert_eq!(rig.app.headings(), ["P0 2499", "P1 2501", "P2 2500", "P3 2500"]);
+}
+
+/// A todo.md with ten thousand tasks, a quarter of them in each priority.
+fn ten_thousand() -> String {
     let mut todo = String::from("# Todo\n\n");
     for i in 1..=10_000u32 {
         let (tag, priority, day) = (["work", "home", "eng", "travel"][i as usize % 4], i % 4, 1 + i % 28);
         todo += &format!("- [ ] Task number {i} with a title of usual length #{tag} P{priority} due:2027-01-{day:02} created:2026-12-01 id:{i}\n");
     }
+    todo
+}
+
+#[test]
+#[ignore = "a timing, not a check"]
+fn ten_thousand_tasks() {
+    use std::time::Instant;
+
+    let todo = ten_thousand();
     let start = Instant::now();
     let mut rig = Rig::with("big", |seed| seed.write("todo.md", &todo));
     println!("open and first frames: {:?}", start.elapsed());
@@ -634,7 +669,6 @@ fn ten_thousand_tasks() {
     });
     time("complete the first match", &mut |rig| rig.click(32.0, row_y(0)));
     time("sort by title", &mut |rig| rig.click(84.0, 115.0));
-    rig.shot("big");
     assert_eq!(rig.titles(md_todo::List::Todo).len(), 10_000);
     assert_eq!(rig.titles(md_todo::List::Done).len(), 1);
 }
@@ -763,12 +797,12 @@ fn the_right_click_menu_sets_a_due_date() {
     let mut rig = Rig::new("due-menu");
     rig.right_click(200.0, row_y(3));
     // "Due" opens the quick dates beside the menu.
-    rig.ctx.input.pointer = Some((258.0, 334.0));
+    rig.ctx.input.pointer = Some((258.0, 362.0));
     rig.settle();
     rig.settle();
     rig.shot("submenu");
     // "Today".
-    rig.click(450.0, 334.0);
+    rig.click(450.0, 366.0);
     rig.shot("today");
     assert_eq!(todo_line(&rig, 2), "- [ ] Review Q1 roadmap draft #work P2 due:2026-12-28 created:2026-12-15 id:3");
 }
@@ -908,4 +942,313 @@ fn a_word_starts_after_spaces_and_punctuation() {
     assert_eq!(start(""), "");
     // From the middle of a word, only what is before the caret goes.
     assert_eq!(word_start("Book flights", 8), 5);
+}
+
+#[test]
+fn the_priority_cell_sets_a_priority() {
+    let mut rig = Rig::new("priority");
+    // "Renew passport" is P1. A click on its priority opens the choices.
+    rig.click(725.0, row_y(0));
+    rig.shot("menu");
+    // "P0".
+    rig.click(750.0, row_y(0) + 34.0);
+    rig.shot("p0");
+    let line = "- [ ] Renew passport #personal P0 due:2026-12-20 created:2026-12-01 id:1 [notes](context/1-renew-passport.md)";
+    assert_eq!(todo_line(&rig, 0), line);
+
+    // "Call the dentist" has no priority. Its row shows "Set" under the pointer.
+    assert_eq!(rig.app.shown()[2], "Call the dentist");
+    rig.click(725.0, row_y(2));
+    rig.shot("none");
+    // "P3", the last choice: a task without a priority has none to take away.
+    rig.click(750.0, row_y(2) + 118.0);
+    assert_eq!(todo_line(&rig, 3), "- [ ] Call the dentist #personal P3 due:2026-12-29 created:2026-12-20 id:4");
+
+    // "No priority", at the end of the menu.
+    rig.click(725.0, row_y(0));
+    rig.click(750.0, row_y(0) + 155.0);
+    let line = "- [ ] Renew passport #personal due:2026-12-20 created:2026-12-01 id:1 [notes](context/1-renew-passport.md)";
+    assert_eq!(todo_line(&rig, 0), line);
+    // The click chose a priority. It opened no task.
+    assert_eq!(rig.app.typed().2, None);
+
+    // A finished task shows its priority and no menu.
+    rig.shortcut(Shortcut::command('2'));
+    rig.click(725.0, row_y(1));
+    rig.shot("done");
+    rig.click(750.0, row_y(1) + 34.0);
+    assert_eq!(rig.read("done.md"), DONE);
+}
+
+#[test]
+fn the_right_click_menu_sets_a_priority() {
+    let mut rig = Rig::new("priority-menu");
+    rig.right_click(200.0, row_y(3));
+    // "Priority" opens the choices beside the menu.
+    rig.ctx.input.pointer = Some((258.0, 334.0));
+    rig.settle();
+    rig.settle();
+    rig.shot("submenu");
+    // "P0".
+    rig.click(450.0, 338.0);
+    rig.shot("p0");
+    assert_eq!(todo_line(&rig, 2), "- [ ] Review Q1 roadmap draft #work P0 due:2027-01-05 created:2026-12-15 id:3");
+}
+
+/// The tasks of the example the view was asked for with, out of order. Today is 2026-12-28.
+const BY_PRIORITY: &str = "\
+# Todo
+
+- [ ] None no date A created:2026-12-01 id:1
+- [ ] P2 no date P2 created:2026-12-01 id:2
+- [ ] P1 due in a month P1 due:2027-01-28 created:2026-12-01 id:3
+- [ ] None due in five days due:2027-01-02 created:2026-12-01 id:4
+- [ ] P0 no date P0 created:2026-12-01 id:5
+- [ ] P2 due in four days P2 due:2027-01-01 created:2026-12-01 id:6
+- [ ] None no date B created:2026-12-01 id:7
+- [ ] P1 due today P1 due:2026-12-28 created:2026-12-01 id:8
+- [ ] None due yesterday due:2026-12-27 created:2026-12-01 id:9
+- [ ] P2 due three days ago P2 due:2026-12-25 created:2026-12-01 id:10
+- [ ] P0 due yesterday P0 due:2026-12-27 created:2026-12-01 id:11
+";
+
+/// Opens the View menu and picks "By priority".
+fn view_by_priority(rig: &mut Rig) {
+    rig.click(654.0, 28.0);
+    rig.click(560.0, 94.0);
+}
+
+#[test]
+fn by_priority_groups_the_tasks_under_their_priority() {
+    let mut rig = Rig::with("view", |seed| {
+        seed.write("todo.md", BY_PRIORITY);
+        // With ids of its own: the two files must not name one task twice.
+        seed.write("done.md", &DONE.replace("id:7", "id:20").replace("id:8", "id:21"));
+    });
+    assert!(rig.app.headings().is_empty());
+    rig.click(654.0, 28.0);
+    rig.shot("menu");
+    rig.click(560.0, 94.0);
+    rig.shot("by-priority");
+    // No task is P3, so P3 has no heading.
+    assert_eq!(rig.app.headings(), ["P0 2", "P1 2", "P2 3", "No priority 4"]);
+    // Inside a priority: the soonest due date first, and the tasks without a date last.
+    let grouped = [
+        "P0 due yesterday",
+        "P0 no date",
+        "P1 due today",
+        "P1 due in a month",
+        "P2 due three days ago",
+        "P2 due in four days",
+        "P2 no date",
+        "None due yesterday",
+        "None due in five days",
+        "None no date A",
+        "None no date B",
+    ];
+    assert_eq!(rig.app.shown(), grouped);
+    assert_eq!(rig.read("todo.md"), BY_PRIORITY);
+
+    // The view holds in the other lists.
+    rig.shortcut(Shortcut::command('2'));
+    rig.shot("done");
+    assert_eq!(rig.app.headings(), ["P1 1", "No priority 1"]);
+    assert_eq!(rig.app.shown(), ["Ship the pricing page", "Send the holiday card list"]);
+    rig.shortcut(Shortcut::command('1'));
+
+    // A click on a column heading sorts inside each priority.
+    rig.click(84.0, 115.0);
+    rig.click(84.0, 115.0);
+    assert_eq!(rig.app.headings(), ["P0 2", "P1 2", "P2 3", "No priority 4"]);
+    assert_eq!(rig.app.shown()[..4], ["P0 no date", "P0 due yesterday", "P1 due today", "P1 due in a month"]);
+    // "By priority" again puts the view back in its own order.
+    view_by_priority(&mut rig);
+    assert_eq!(rig.app.shown(), grouped);
+    // The priority heading sorts nothing here. The list is already in that order.
+    rig.click(731.0, 115.0);
+    assert_eq!(rig.app.shown(), grouped);
+
+    // The search and the tags narrow the groups. An empty group goes.
+    rig.shortcut(Shortcut::command('f'));
+    rig.type_text("no date");
+    assert_eq!(rig.app.headings(), ["P0 1", "P2 1", "No priority 2"]);
+    rig.shortcut(Shortcut::command('a'));
+    rig.key(Key::Backspace);
+
+    // "Default" is one list again, the soonest due date first.
+    rig.click(654.0, 28.0);
+    rig.click(560.0, 66.0);
+    rig.shot("default");
+    assert!(rig.app.headings().is_empty());
+    assert_eq!(rig.app.shown()[..3], ["P2 due three days ago", "P0 due yesterday", "None due yesterday"]);
+}
+
+#[test]
+fn a_task_can_be_changed_in_the_by_priority_view() {
+    let mut rig = Rig::with("view-edit", |seed| seed.write("todo.md", BY_PRIORITY));
+    view_by_priority(&mut rig);
+    // Row 0 is the heading "P0", rows 1 and 2 its tasks. Row 3 is "P1", row 4 "P1 due today".
+    // Its priority, set to P0 from the cell: the task changes group.
+    rig.click(725.0, row_y(4));
+    rig.shot("priority");
+    rig.click(750.0, row_y(4) + 34.0);
+    rig.shot("moved");
+    assert_eq!(rig.app.headings(), ["P0 3", "P1 1", "P2 3", "No priority 4"]);
+    assert_eq!(rig.app.shown()[..4], ["P0 due yesterday", "P1 due today", "P0 no date", "P1 due in a month"]);
+    assert_eq!(rig.app.selected_title(), Some("P1 due today"));
+    assert_eq!(todo_line(&rig, 7), "- [ ] P1 due today P0 due:2026-12-28 created:2026-12-01 id:8");
+
+    // The due date of "P0 no date", now row 3, set to today from the cell.
+    rig.click(830.0, row_y(3));
+    rig.click(850.0, row_y(3) + 34.0);
+    assert_eq!(todo_line(&rig, 4), "- [ ] P0 no date P0 due:2026-12-28 created:2026-12-01 id:5");
+
+    // The checkbox of the first task.
+    rig.click(32.0, row_y(1));
+    assert_eq!(rig.titles(md_todo::List::Done), ["P0 due yesterday"]);
+    assert_eq!(rig.app.headings()[0], "P0 2");
+
+    // The archive button of the row under the pointer. Both tasks left in P0 are due today,
+    // so the older one is first.
+    assert_eq!(rig.app.shown()[..2], ["P0 no date", "P1 due today"]);
+    rig.ctx.input.pointer = Some((200.0, row_y(1)));
+    rig.settle();
+    rig.click(981.0, row_y(1));
+    assert_eq!(rig.titles(md_todo::List::Archive), ["P0 no date"]);
+
+    // Enter opens the selected task. A new title is saved from the sheet.
+    rig.click(200.0, row_y(1));
+    rig.key(Key::Enter);
+    assert_eq!(rig.app.typed().2, Some("P1 due today"));
+    rig.shortcut(Shortcut::command('a'));
+    rig.type_text("Renamed");
+    rig.shortcut(Shortcut::command(Key::Enter));
+    assert_eq!(todo_line(&rig, 6), "- [ ] Renamed P0 due:2026-12-28 created:2026-12-01 id:8");
+
+    // A task added from the quick add field lands in its group.
+    rig.shortcut(Shortcut::command('n'));
+    rig.type_text("Brand new P1");
+    rig.key(Key::Enter);
+    assert_eq!(rig.app.headings()[..2], ["P0 1", "P1 2"]);
+}
+
+#[test]
+fn the_keyboard_steps_over_the_headings() {
+    let mut rig = Rig::with("view-keys", |seed| seed.write("todo.md", BY_PRIORITY));
+    view_by_priority(&mut rig);
+    // The last task of P0. Down goes to the first of P1, over the heading.
+    rig.click(200.0, row_y(2));
+    assert_eq!(rig.app.selected_title(), Some("P0 no date"));
+    rig.key(Key::Down);
+    rig.shot("down");
+    assert_eq!(rig.app.selected_title(), Some("P1 due today"));
+    rig.key(Key::Up);
+    assert_eq!(rig.app.selected_title(), Some("P0 no date"));
+    // Up from the first task stays there. The heading over it takes no selection.
+    rig.key(Key::Up);
+    rig.key(Key::Up);
+    rig.shot("top");
+    assert_eq!(rig.app.selected_title(), Some("P0 due yesterday"));
+    // A click on a heading selects the first task under it.
+    rig.click(200.0, row_y(6));
+    assert_eq!(rig.app.selected_title(), Some("P2 due three days ago"));
+    // The selected task is the one the keys act on.
+    rig.shortcut(Shortcut::command('d'));
+    assert_eq!(rig.titles(md_todo::List::Done), ["P2 due three days ago"]);
+    assert_eq!(rig.app.selected_title(), Some("P2 due in four days"));
+    // Completing the only task of a group removes the group. The selection moves on to a task.
+    rig.click(200.0, row_y(4));
+    rig.shortcut(Shortcut::command('d'));
+    rig.shortcut(Shortcut::command('d'));
+    assert_eq!(rig.app.headings(), ["P0 2", "P2 2", "No priority 4"]);
+    assert_eq!(rig.app.selected_title(), Some("P2 due in four days"));
+}
+
+#[test]
+fn the_view_and_the_text_size_are_remembered() {
+    use crate::app::{Layout, TextStep};
+    let rig = Rig::new("settings");
+    let file = rig.store.dir().join("app/settings");
+    let open = || TodoApp::new(rig.store.clone()).without_watcher().remember_in(Some(file.clone()));
+    // No file yet: the default view, and nothing is written until something changes.
+    let mut app = open();
+    assert!(app.headings().is_empty());
+    assert_eq!(app.text_size(), 1.0);
+    assert!(!file.exists());
+    app.set_layout(Layout::ByPriority);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "view = priority\ntext = 1\n");
+    // The next window opens in the same view.
+    let mut app = open();
+    assert_eq!(app.headings(), ["P0 1", "P1 2", "P2 1", "P3 1", "No priority 1"]);
+    app.set_layout(Layout::Default);
+    app.step_text_size(TextStep::Bigger);
+    app.step_text_size(TextStep::Bigger);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "view = default\ntext = 1.25\n");
+    let app = open();
+    assert!(app.headings().is_empty());
+    assert_eq!(app.text_size(), 1.25);
+    // A file that says something else is no reason to fail.
+    fs::write(&file, "view = sideways\ntext = 40\nmore = things\nno equals sign\n").unwrap();
+    let app = open();
+    assert!(app.headings().is_empty());
+    assert_eq!(app.text_size(), 1.0);
+    // One good line among bad ones still counts.
+    fs::write(&file, "text = huge\nview = priority\n").unwrap();
+    assert_eq!(open().headings().len(), 5);
+}
+
+#[test]
+fn command_plus_and_minus_change_the_text_size() {
+    let mut rig = Rig::new("text-size");
+    assert_eq!(rig.ctx.zoom(), 1.0);
+    // Command + is Command Shift = on the keyboard. Command = alone works too.
+    rig.shortcut(Shortcut::command('=').shift());
+    assert_eq!((rig.app.text_size(), rig.ctx.zoom()), (1.1, 1.1));
+    rig.shortcut(Shortcut::command('='));
+    rig.shot("bigger");
+    assert_eq!(rig.ctx.zoom(), 1.25);
+    rig.shortcut(Shortcut::command('0'));
+    assert_eq!(rig.ctx.zoom(), 1.0);
+    // It stops at the smallest size and at the biggest.
+    for _ in 0..5 {
+        rig.shortcut(Shortcut::command('-'));
+    }
+    rig.shot("smallest");
+    assert_eq!(rig.ctx.zoom(), 0.8);
+    for _ in 0..12 {
+        rig.shortcut(Shortcut::command('='));
+    }
+    rig.shot("biggest");
+    assert_eq!(rig.ctx.zoom(), 2.0);
+    rig.shortcut(Shortcut::command('0'));
+
+    // The keys work while a text field has the keyboard, and type nothing into it.
+    rig.shortcut(Shortcut::command('n'));
+    rig.type_text("Buy milk");
+    rig.shortcut(Shortcut::command('-'));
+    assert_eq!(rig.ctx.zoom(), 0.9);
+    assert_eq!(rig.app.typed().0, "Buy milk");
+    rig.shortcut(Shortcut::command('0'));
+    // And with the edit sheet open.
+    rig.click(200.0, row_y(0));
+    rig.key(Key::Enter);
+    rig.shortcut(Shortcut::command('='));
+    assert_eq!(rig.ctx.zoom(), 1.1);
+    assert_eq!(rig.app.typed().2, Some("Renew passport"));
+    assert_eq!(rig.read("todo.md"), TODO);
+}
+
+#[test]
+fn the_view_menu_changes_the_text_size() {
+    let mut rig = Rig::new("text-menu");
+    rig.click(654.0, 28.0);
+    // "Text size" opens the choices beside the menu.
+    rig.ctx.input.pointer = Some((560.0, 131.0));
+    rig.settle();
+    rig.settle();
+    rig.shot("menu");
+    // "Bigger".
+    rig.click(726.0, 158.0);
+    rig.shot("bigger");
+    assert_eq!(rig.ctx.zoom(), 1.1);
 }

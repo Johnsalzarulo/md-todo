@@ -71,9 +71,19 @@ cargo install --path .
 - Click a due date to set it to today, tomorrow, or a week from today. It works on a task
   that already has a date, so an overdue task is two clicks from next week. The same
   choices are in the right click menu and in the edit sheet.
+- Click a priority to change it. A task without one shows a Set button when you hover its
+  row. The same choices are in the right click menu.
 - Click a tag to show only the tasks with that tag. Click it again to show them all. The
   Tags menu lists every tag in the list, with a count.
 - Click a column header to sort.
+- The View menu has two views. Default is one list, the soonest due date first. By priority
+  puts the tasks under a heading for each priority, `P0` first and the tasks without a
+  priority last. Inside a priority the soonest due date is on top and the tasks without a
+  date are last. Everything works the same in both views.
+- The View menu also sets the text size. ⌘+ makes it bigger, ⌘- smaller, and ⌘0 puts it
+  back. It scales the whole window, so the rows grow with the text.
+- The window remembers the view and the text size. They are kept in
+  `~/Library/Application Support/md-todo/settings`, apart from your tasks.
 - The Problems view shows up only when something is out of step, such as a notes file that
   no task links to. Each problem has a button that fixes it.
 
@@ -94,6 +104,12 @@ Quick due dates, and one tag at a time.
 | --- | --- |
 | ![The menu of quick due dates, open on an overdue task](docs/screenshots/dates.png) | ![The list showing only the tasks tagged eng](docs/screenshots/tags.png) |
 
+The priority menu, and the By priority view.
+
+| | |
+| --- | --- |
+| ![The menu of priorities, open on a task](docs/screenshots/priority.png) | ![The list grouped under a heading for each priority](docs/screenshots/by-priority.png) |
+
 Done, and dark mode. The window follows your Mac's appearance.
 
 | | |
@@ -110,6 +126,7 @@ Done, and dark mode. The window follows your Mac's appearance.
 | ⌘⌫ | Archive or unarchive the selected task |
 | ⌘⌫ or ⌥⌫ in a text field | Delete the word before the cursor |
 | ⌘1 to ⌘4 | Todo, Done, Archive, Problems |
+| ⌘+, ⌘-, ⌘0 | Bigger text, smaller text, the default size |
 | ⌘R | Read the files again |
 
 ## The `todo` tool

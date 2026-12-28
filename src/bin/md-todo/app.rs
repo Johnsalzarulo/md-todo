@@ -4,6 +4,7 @@
 //! copy. Every change goes through the store, which reads the files fresh, and hands back
 //! what is now on disk.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -32,6 +33,72 @@ impl View {
             View::Done => Some(List::Done),
             View::Archive => Some(List::Archive),
             View::Problems => None,
+        }
+    }
+}
+
+/// How a list is laid out. The window calls this the view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Layout {
+    /// One list, in the list's own order.
+    #[default]
+    Default,
+    /// The tasks of each priority under a heading, the most urgent priority first.
+    ByPriority,
+}
+
+impl Layout {
+    const ALL: [Layout; 2] = [Layout::Default, Layout::ByPriority];
+
+    fn label(self) -> &'static str {
+        match self {
+            Layout::Default => "Default",
+            Layout::ByPriority => "By priority",
+        }
+    }
+
+    /// The name in the settings file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Layout::Default => "default",
+            Layout::ByPriority => "priority",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Layout> {
+        Layout::ALL.into_iter().find(|layout| layout.name() == name)
+    }
+}
+
+/// The text sizes, as how much the whole window is scaled. Command with + and - step through
+/// them.
+pub const TEXT_SIZES: [f32; 8] = [0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+
+/// The text size the window starts with.
+pub const TEXT_SIZE: f32 = 1.0;
+
+/// A change of the text size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextStep {
+    Bigger,
+    Smaller,
+    Default,
+}
+
+/// A row of the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Row {
+    /// A task, as a position in the current list.
+    Task(usize),
+    /// The heading over the tasks of one priority, with how many there are.
+    Group(Option<Priority>, usize),
+}
+
+impl Row {
+    fn task(self) -> Option<usize> {
+        match self {
+            Row::Task(index) => Some(index),
+            Row::Group(..) => None,
         }
     }
 }
@@ -71,6 +138,9 @@ enum Action {
     Save,
     /// Sets the due date, or clears it.
     SetDue(TaskRef, Option<Date>),
+    SetPriority(TaskRef, Option<Priority>),
+    SetLayout(Layout),
+    TextSize(TextStep),
     /// Shows only the tasks with this tag, or all of them again when it is already the one
     /// shown. `None` shows all.
     FilterTag(Option<String>),
@@ -89,8 +159,14 @@ pub struct TodoApp {
     snapshot: Snapshot,
     issues: Vec<Issue>,
     view: View,
-    /// The tasks shown, as positions in the current list: searched, then sorted.
-    rows: Vec<usize>,
+    layout: Layout,
+    /// One of [`TEXT_SIZES`].
+    text_size: f32,
+    /// The file the layout and the text size are kept in between runs, if any.
+    settings: Option<PathBuf>,
+    /// The rows shown: the tasks searched, then sorted, with a heading over each group when
+    /// the layout has groups.
+    rows: Vec<Row>,
     selected: Option<usize>,
     /// The id of the selected task, so that the selection follows it when the rows change.
     selected_id: Option<u32>,
@@ -102,6 +178,8 @@ pub struct TodoApp {
     /// The task whose date menu is open, as a position in the current list. Its date cell
     /// keeps its look while the pointer is on the menu.
     date_menu: Option<usize>,
+    /// The same for the menu of priorities.
+    priority_menu: Option<usize>,
     /// Whether a menu of the window was open when it was last drawn. A row under a menu is
     /// not under the pointer.
     menu_open: bool,
@@ -137,6 +215,9 @@ impl TodoApp {
             snapshot: Snapshot::default(),
             issues: Vec::new(),
             view: View::Todo,
+            layout: Layout::Default,
+            text_size: TEXT_SIZE,
+            settings: None,
             rows: Vec::new(),
             selected: None,
             selected_id: None,
@@ -145,6 +226,7 @@ impl TodoApp {
             search: String::new(),
             tag: None,
             date_menu: None,
+            priority_menu: None,
             menu_open: false,
             menu_seen: false,
             delete_word: false,
@@ -157,6 +239,49 @@ impl TodoApp {
         };
         app.reload();
         app
+    }
+
+    /// Keeps the layout and the text size in `file` between runs, and starts with the ones
+    /// saved there.
+    pub fn remember_in(mut self, file: Option<PathBuf>) -> TodoApp {
+        if let Some(file) = &file {
+            let saved = crate::settings::read(file);
+            (self.layout, self.text_size) = (saved.layout, saved.text_size);
+            self.refresh_rows();
+        }
+        self.settings = file;
+        self
+    }
+
+    /// How much the whole window is scaled, text and all.
+    pub fn text_size(&self) -> f32 {
+        self.text_size
+    }
+
+    /// Makes the text a step bigger or smaller, or the size it starts with, and remembers it
+    /// for the next run. The window takes the new size when it is next drawn.
+    pub fn step_text_size(&mut self, step: TextStep) {
+        let now = TEXT_SIZES.iter().position(|&size| size >= self.text_size).unwrap_or(TEXT_SIZES.len() - 1);
+        let size = match step {
+            TextStep::Bigger => TEXT_SIZES[(now + 1).min(TEXT_SIZES.len() - 1)],
+            TextStep::Smaller => TEXT_SIZES[now.saturating_sub(1)],
+            TextStep::Default => TEXT_SIZE,
+        };
+        if size != self.text_size {
+            self.text_size = size;
+            self.save_settings();
+        }
+    }
+
+    fn save_settings(&self) {
+        if let Some(file) = &self.settings {
+            let settings = crate::settings::Settings {
+                layout: self.layout,
+                text_size: self.text_size,
+            };
+            // The window works the same if this fails. It only starts as it did before.
+            let _ = crate::settings::write(file, settings);
+        }
     }
 
     /// Never starts the thread that watches the files. For tests, which reload by hand.
@@ -180,7 +305,23 @@ impl TodoApp {
             return Vec::new();
         };
         let items = self.snapshot.list(list);
-        self.rows.iter().map(|&i| items[i].task.title.as_str()).collect()
+        self.rows.iter().filter_map(|row| row.task()).map(|i| items[i].task.title.as_str()).collect()
+    }
+
+    /// The headings shown, from the top, each with its count.
+    #[cfg(test)]
+    pub fn headings(&self) -> Vec<String> {
+        let headings = self.rows.iter().filter_map(|row| match row {
+            Row::Group(priority, count) => Some(format!("{} {count}", group_title(*priority))),
+            Row::Task(_) => None,
+        });
+        headings.collect()
+    }
+
+    /// The title of the selected task.
+    #[cfg(test)]
+    pub fn selected_title(&self) -> Option<&str> {
+        self.selected_item().map(|item| item.task.title.as_str())
     }
 
     /// What the quick add field, the search field, and the title field of the edit sheet hold.
@@ -201,6 +342,18 @@ impl TodoApp {
         self.selected_id = None;
         self.sort = None;
         self.refresh_rows();
+    }
+
+    /// Lays the lists out another way, and remembers it for the next run.
+    pub fn set_layout(&mut self, layout: Layout) {
+        let changed = self.layout != layout;
+        self.layout = layout;
+        // A layout comes in its own order. A sort picked on a column heading is dropped.
+        self.sort = None;
+        self.refresh_rows();
+        if changed {
+            self.save_settings();
+        }
     }
 
     /// Reads the files again.
@@ -243,35 +396,52 @@ impl TodoApp {
         let shown = |item: &Item| {
             tag.is_none_or(|tag| has_tag(item, tag)) && (query.is_empty() || matches(item, query))
         };
-        let mut rows: Vec<usize> = (0..items.len()).filter(|&i| shown(&items[i])).collect();
+        let mut tasks: Vec<usize> = (0..items.len()).filter(|&i| shown(&items[i])).collect();
         let by_default = |a: &usize, b: &usize| default_order(list, &items[*a], &items[*b]);
+        let by_priority = |a: &usize, b: &usize| none_last(items[*a].task.priority, items[*b].task.priority);
         match self.sort {
-            None => rows.sort_by(by_default),
+            None => tasks.sort_by(by_default),
             Some(sort) => {
-                rows.sort_by(by_default);
+                tasks.sort_by(by_default);
                 // The sorts below are stable, so equal rows keep the default order.
                 match sort.column {
-                    COLUMN_TASK => rows.sort_by_cached_key(|&i| items[i].task.title.to_lowercase()),
-                    COLUMN_PRIORITY => rows.sort_by(|&a, &b| none_last(items[a].task.priority, items[b].task.priority)),
-                    _ => rows.sort_by(|&a, &b| none_last(date_shown(list, &items[a].task), date_shown(list, &items[b].task))),
+                    COLUMN_TASK => tasks.sort_by_cached_key(|&i| items[i].task.title.to_lowercase()),
+                    COLUMN_PRIORITY => tasks.sort_by(by_priority),
+                    _ => tasks.sort_by(|&a, &b| none_last(date_shown(list, &items[a].task), date_shown(list, &items[b].task))),
                 }
                 if sort.direction == SortDirection::Descending {
-                    rows.reverse();
+                    tasks.reverse();
+                }
+            }
+        }
+        let mut rows: Vec<Row> = Vec::with_capacity(tasks.len() + 5);
+        match self.layout {
+            Layout::Default => rows.extend(tasks.into_iter().map(Row::Task)),
+            Layout::ByPriority => {
+                // Stable too: inside one priority the tasks keep the order they have above.
+                tasks.sort_by(by_priority);
+                for group in tasks.chunk_by(|&a, &b| items[a].task.priority == items[b].task.priority) {
+                    rows.push(Row::Group(items[group[0]].task.priority, group.len()));
+                    rows.extend(group.iter().copied().map(Row::Task));
                 }
             }
         }
         // The selection follows its task. When the task left the list, the row that took its
         // place is selected, so that the keyboard can go on down the list.
-        let followed = self.selected_id.and_then(|id| rows.iter().position(|&i| items[i].task.id == Some(id)));
-        self.selected = followed.or(self.selected.filter(|_| !rows.is_empty()).map(|row| row.min(rows.len() - 1)));
-        self.selected_id = self.selected.and_then(|row| items[rows[row]].task.id);
+        let place = |id| rows.iter().position(|row| row.task().is_some_and(|i| items[i].task.id == Some(id)));
+        let followed = self.selected_id.and_then(place);
+        let kept = self.selected.filter(|_| !rows.is_empty()).map(|row| row.min(rows.len() - 1));
+        // A heading is never selected. The task under it is, and every heading has one.
+        let kept = kept.map(|row| if rows[row].task().is_some() { row } else { row + 1 });
+        self.selected = followed.or(kept);
+        self.selected_id = self.selected.and_then(|row| rows[row].task()).and_then(|i| items[i].task.id);
         self.rows = rows;
     }
 
     fn selected_item(&self) -> Option<&Item> {
         let list = self.view.list()?;
-        let row = *self.rows.get(self.selected?)?;
-        self.snapshot.list(list).get(row)
+        let index = self.rows.get(self.selected?)?.task()?;
+        self.snapshot.list(list).get(index)
     }
 
     fn start_watching(&mut self, ui: &Ui<'_>) {
@@ -291,6 +461,15 @@ impl TodoApp {
         self.delete_word = typing && ui.input().shortcuts.iter().any(|shortcut| word_keys.contains(shortcut));
         if self.delete_word {
             ui.take_key(Key::Backspace);
+        }
+        // The text size, wherever the keyboard is. Command + is Command Shift = on the keyboard,
+        // and the key is read without its Shift.
+        let steps = [('=', TextStep::Bigger), ('+', TextStep::Bigger), ('-', TextStep::Smaller), ('0', TextStep::Default)];
+        for (key, step) in steps {
+            let plain = Shortcut::command(key);
+            if ui.shortcut_pressed(plain) || ui.shortcut_pressed(plain.shift()) {
+                self.step_text_size(step);
+            }
         }
         if self.edit.is_some() {
             // Asked of the raw input: a focused button or select would otherwise keep the
@@ -351,6 +530,26 @@ impl TodoApp {
             });
             ui.spacer();
             if let Some(list) = self.view.list() {
+                let layout = self.layout;
+                let button = ui.button("View").outline().icon_end(IconName::ChevronDown);
+                let button = button.tooltip("Choose how the list is laid out").response();
+                let text_size = self.text_size;
+                let picked = ui.dropdown_menu(&button).align(Align::End).children(|ui| {
+                    let mut picked = None;
+                    for choice in Layout::ALL {
+                        let item = ui.menu_item(choice.label()).when(choice == layout, |item| item.checked(true));
+                        if item.clicked() {
+                            picked = Some(Action::SetLayout(choice));
+                        }
+                    }
+                    ui.menu_separator();
+                    let step = ui.submenu("Text size").children(|ui| text_size_menu(ui, text_size));
+                    picked.or(step.flatten().map(Action::TextSize))
+                });
+                self.menu_seen |= picked.is_some();
+                if let Some(Some(picked)) = picked {
+                    *action = Some(picked);
+                }
                 let tag = self.tag.as_deref();
                 // Plain while it shows every tag, filled while it shows one.
                 let button = match tag {
@@ -447,40 +646,65 @@ impl TodoApp {
             List::Done => "Completed",
             List::Archive => "Archived",
         };
+        // Grouped by priority, the list is always in that order. The heading sorts nothing.
+        let priority = TableColumn::new("Priority").w(92);
+        let priority = match self.layout {
+            Layout::Default => priority.sortable(),
+            Layout::ByPriority => priority,
+        };
         let columns = [
             TableColumn::new("").w(34),
             TableColumn::new("Task").w_fill().sortable(),
             TableColumn::new("Tags").w(200),
-            TableColumn::new("Priority").w(92).sortable(),
+            priority,
             TableColumn::new(date_title).w(116).sortable(),
             TableColumn::new("").w(72),
         ];
         let selected = self.selected;
         let filter = self.tag.as_deref();
-        let date_menu = self.date_menu;
-        let mut date_menu_now = None;
+        let (date_menu, priority_menu) = (self.date_menu, self.priority_menu);
+        let (mut date_menu_now, mut priority_menu_now) = (None, None);
         // The pointer, unless the edit sheet or a menu covers the table.
         let pointer = ui.pointer().filter(|_| self.edit.is_none() && !self.menu_open);
         let table = ui
             .table(&columns, rows.len())
             .h_fill()
-            .row_height(36)
+            .row_height(ROW_HEIGHT)
             .selected(&mut self.selected)
             .sort(&mut self.sort)
             .show(|row, i| {
-                let item = &items[rows[i]];
+                let index = match rows[i] {
+                    Row::Task(index) => index,
+                    Row::Group(priority, count) => {
+                        row.cell(|ui| first_cell(ui, |_| {}));
+                        row.cell(|ui| {
+                            ui.row().gap(8).items_center().children(|ui| {
+                                ui.text(group_title(priority)).font_semibold();
+                                ui.text(count).text_sm().muted();
+                            });
+                        });
+                        // A row has a cell for every column.
+                        for _ in 2..columns.len() {
+                            row.text("");
+                        }
+                        return;
+                    }
+                };
+                let item = &items[index];
                 let task = &item.task;
                 // Asked of the row's place, not of its hover: the pointer over one of the
                 // row's own buttons is still over the row.
                 let place = row.response().rect();
                 let active = selected == Some(i) || pointer.is_some_and(|(x, y)| place.contains(x, y));
                 row.cell(|ui| {
-                    let mut done = task.done;
-                    let label = if done { "Mark incomplete" } else { "Mark complete" };
-                    if ui.checkbox(&mut done, "").aria_label(label).changed() {
-                        let task = item.task_ref();
-                        *action = Some(if done { Action::Complete(task) } else { Action::Reopen(task) });
-                    }
+                    first_cell(ui, |ui| {
+                        let mut done = task.done;
+                        let label = if done { "Mark incomplete" } else { "Mark complete" };
+                        if ui.checkbox(&mut done, "").aria_label(label).changed() {
+                            let task = item.task_ref();
+                            *action = Some(if done { Action::Complete(task) } else { Action::Reopen(task) });
+                        }
+                    });
                 });
                 row.cell(|ui| {
                     ui.row().w_fill().gap(6).items_center().children(|ui| {
@@ -523,21 +747,37 @@ impl TodoApp {
                     });
                 });
                 row.cell(|ui| {
-                    match task.priority {
-                        Some(Priority::P0) => ui.badge("P0").danger(),
-                        Some(Priority::P1) => ui.badge("P1").warning(),
-                        Some(priority) => ui.badge(priority),
-                        None => return,
-                    };
+                    // Only a task still to do has a priority worth changing from the list.
+                    if list != List::Todo {
+                        if let Some(priority) = task.priority {
+                            priority_badge(ui, priority);
+                        }
+                        return;
+                    }
+                    let open = priority_menu == Some(index);
+                    let button = cell_button(ui, |ui| match task.priority {
+                        Some(priority) => priority_badge(ui, priority),
+                        // A task without a priority shows the way to set one only on its own row.
+                        None if active || open => {
+                            ui.icon(IconName::Flag).size(14).text_color(theme.muted_foreground);
+                            ui.text("Set").text_sm().muted();
+                        }
+                        None => {}
+                    });
+                    ui.tooltip(&button, "Set the priority");
+                    let chosen = ui.dropdown_menu(&button).children(|ui| priority_choices(ui, task.priority));
+                    if chosen.is_some() {
+                        priority_menu_now = Some(index);
+                    }
+                    if let Some(Some(priority)) = chosen {
+                        *action = Some(Action::SetPriority(item.task_ref(), priority));
+                    }
                 });
                 match (list, date_shown(list, task)) {
                     // A due date is a button that opens the quick dates.
                     (List::Todo, due) => row.cell(|ui| {
-                        let open = date_menu == Some(rows[i]);
-                        // Pulled left by its padding, so the date lines up with the heading.
-                        let button = ui.row().h(24).px(6).gap(4).items_center().rounded_md().ml(-6);
-                        let button = button.hover(|style| style.bg(theme.muted));
-                        let (_, button) = button.children_with_response(|ui| match due {
+                        let open = date_menu == Some(index);
+                        let button = cell_button(ui, |ui| match due {
                             Some(date) if task.overdue(today) => {
                                 ui.text(short_date(date, today)).text_color(theme.danger);
                             }
@@ -551,13 +791,10 @@ impl TodoApp {
                             }
                             None => {}
                         });
-                        if button.hovered() {
-                            ui.set_cursor(CursorIcon::Pointer);
-                        }
                         ui.tooltip(&button, "Set the due date");
                         let chosen = ui.dropdown_menu(&button).children(|ui| due_menu(ui, today, due));
                         if chosen.is_some() {
-                            date_menu_now = Some(rows[i]);
+                            date_menu_now = Some(index);
                         }
                         match chosen.flatten() {
                             Some(DueChoice::Date(date)) => *action = Some(Action::SetDue(item.task_ref(), date)),
@@ -595,13 +832,22 @@ impl TodoApp {
                 });
             });
 
-        if let Some(row) = table.activated()
-            && let Some(item) = rows.get(row).map(|&i| &items[i])
-        {
+        let task_at = |row: usize| rows.get(row).and_then(|row| row.task()).map(|i| &items[i]);
+        if let Some(item) = table.activated().and_then(task_at) {
             *action = Some(Action::Edit(item.clone()));
         }
+        // A heading is never selected. A click on one, or a key that lands on one, selects the
+        // task under it. A step up from that task goes on to the task over the heading.
+        if let Some(row) = self.selected
+            && task_at(row).is_none()
+            && row + 1 < rows.len()
+        {
+            let up = row > 0 && selected == Some(row + 1);
+            self.selected = Some(if up { row - 1 } else { row + 1 });
+            ui.request_repaint();
+        }
         // A right click selects its row first, so the menu is about the selected task.
-        let chosen = self.selected.and_then(|row| rows.get(row)).map(|&i| &items[i]);
+        let chosen = self.selected.and_then(task_at);
         let menu = ui.context_menu(&table.response()).children(|ui| {
             let Some(item) = chosen else {
                 return;
@@ -618,6 +864,10 @@ impl TodoApp {
                 *action = Some(toggled);
             }
             if list == List::Todo {
+                let priority = ui.submenu("Priority").icon(IconName::Flag);
+                if let Some(Some(priority)) = priority.children(|ui| priority_choices(ui, item.task.priority)) {
+                    *action = Some(Action::SetPriority(task.clone(), priority));
+                }
                 let due = ui.submenu("Due").icon(IconName::Calendar);
                 match due.children(|ui| due_menu(ui, today, item.task.due)).flatten() {
                     Some(DueChoice::Date(date)) => *action = Some(Action::SetDue(task.clone(), date)),
@@ -640,11 +890,12 @@ impl TodoApp {
             }
         });
 
-        self.menu_seen |= menu.is_some() || date_menu_now.is_some();
+        self.menu_seen |= menu.is_some() || date_menu_now.is_some() || priority_menu_now.is_some();
         self.date_menu = date_menu_now;
+        self.priority_menu = priority_menu_now;
         let sort_changed = table.sort_changed();
         if table.changed() {
-            self.selected_id = self.selected.and_then(|row| self.rows.get(row)).and_then(|&i| items[i].task.id);
+            self.selected_id = self.selected.and_then(task_at).and_then(|item| item.task.id);
         }
         if sort_changed {
             self.refresh_rows();
@@ -688,7 +939,7 @@ impl TodoApp {
         };
         let priorities = [
             (None, "None"),
-            (Some(Priority::P0), "P0, most urgent"),
+            (Some(Priority::P0), "P0"),
             (Some(Priority::P1), "P1"),
             (Some(Priority::P2), "P2"),
             (Some(Priority::P3), "P3"),
@@ -884,6 +1135,22 @@ impl TodoApp {
                 };
                 store.update(&task, &patch).map(Some)
             }
+            Action::SetLayout(layout) => {
+                self.set_layout(layout);
+                return;
+            }
+            Action::TextSize(step) => {
+                self.step_text_size(step);
+                return;
+            }
+            Action::SetPriority(task, priority) => {
+                self.selected_id = task.id.or(self.selected_id);
+                let patch = Patch {
+                    priority: Some(priority),
+                    ..Patch::default()
+                };
+                store.update(&task, &patch).map(Some)
+            }
             Action::Complete(task) => store.complete(&task).map(Some),
             Action::Reopen(task) => store.reopen(&task).map(Some),
             Action::Archive(task) => store.archive(&task).map(Some),
@@ -918,6 +1185,91 @@ fn date_shown(list: List, task: &Task) -> Option<Date> {
         List::Done => task.done_on,
         List::Archive => task.archived_on,
     }
+}
+
+/// The height of a table row.
+const ROW_HEIGHT: f32 = 36.0;
+
+/// The first cell of a table row: what `content` draws, and a thin line under the whole row,
+/// so the eye can follow one task across the columns.
+fn first_cell<'a>(ui: &mut Ui<'a>, content: impl FnOnce(&mut Ui<'a>)) {
+    let line = ui.theme().border;
+    // As tall as the row, so that its bottom edge is the row's.
+    ui.row().h(ROW_HEIGHT).items_center().children(|ui| {
+        // From the row's left edge to past its right one, where the table cuts it off. Declared
+        // first, so the cells are drawn over it.
+        ui.row().absolute().left(-12).right(-10_000).bottom(0).h(1).bg(line).children(|_| {});
+        content(ui);
+    });
+}
+
+/// A table cell that is a button: what `content` draws, on a background while the pointer is
+/// over it. Pulled left by its padding, so the content lines up with the column heading.
+fn cell_button<'a>(ui: &mut Ui<'a>, content: impl FnOnce(&mut Ui<'a>)) -> Response {
+    let theme = ui.theme();
+    // Darker than a neutral badge and than a row under the pointer, so it shows over both.
+    let fill = theme.muted.mix(theme.foreground, 0.1);
+    let button = ui.row().h(24).px(6).gap(4).items_center().rounded_md().ml(-6);
+    let (_, button) = button.hover(|style| style.bg(fill)).children_with_response(content);
+    if button.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    button
+}
+
+/// The choices of the text size. Returns the one picked.
+fn text_size_menu(ui: &mut Ui<'_>, size: f32) -> Option<TextStep> {
+    let mut picked = None;
+    let (smallest, biggest) = (TEXT_SIZES[0], TEXT_SIZES[TEXT_SIZES.len() - 1]);
+    let choices = [
+        ("Bigger", '+', TextStep::Bigger, size >= biggest),
+        ("Smaller", '-', TextStep::Smaller, size <= smallest),
+        ("Default size", '0', TextStep::Default, size == TEXT_SIZE),
+    ];
+    ui.menu_label(format_args!("{:.0}%", size * 100.0));
+    for (label, key, step, off) in choices {
+        if ui.menu_item(label).shortcut(Shortcut::command(key)).disabled(off).clicked() {
+            picked = Some(step);
+        }
+    }
+    picked
+}
+
+/// The heading over the tasks that have `priority`.
+fn group_title(priority: Option<Priority>) -> &'static str {
+    match priority {
+        Some(priority) => priority.as_str(),
+        None => "No priority",
+    }
+}
+
+/// The badge of a priority. The two most urgent are in color.
+fn priority_badge(ui: &mut Ui<'_>, priority: Priority) {
+    match priority {
+        Priority::P0 => ui.badge("P0").danger(),
+        Priority::P1 => ui.badge("P1").warning(),
+        priority => ui.badge(priority),
+    };
+}
+
+/// The menu of priorities for a task that has `priority`. Returns the one picked: `Some(None)`
+/// is no priority.
+fn priority_choices(ui: &mut Ui<'_>, priority: Option<Priority>) -> Option<Option<Priority>> {
+    let mut picked = None;
+    for choice in Priority::ALL {
+        // The priority the task has now is checked. Picking it again changes nothing.
+        let item = ui.menu_item(choice).when(priority == Some(choice), |item| item.checked(true));
+        if item.clicked() && priority != Some(choice) {
+            picked = Some(Some(choice));
+        }
+    }
+    if priority.is_some() {
+        ui.menu_separator();
+        if ui.menu_item("No priority").clicked() {
+            picked = Some(None);
+        }
+    }
+    picked
 }
 
 /// The due dates one click away, as days from today.
@@ -1119,6 +1471,11 @@ impl App for TodoApp {
         self.menu_open = std::mem::take(&mut self.menu_seen);
         let mut action = None;
         self.shortcuts(ui, &mut action);
+        // The text size is a zoom of the whole window, so the rows and the buttons grow with
+        // the text.
+        if ui.zoom() != self.text_size {
+            ui.set_zoom(self.text_size);
+        }
         ui.column().fill().p(12).gap(10).children(|ui| {
             self.toolbar(ui, &mut action);
             match self.view {

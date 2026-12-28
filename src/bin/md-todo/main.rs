@@ -4,6 +4,7 @@
 //! does the `MD_TODO_DIR` environment variable.
 
 mod app;
+mod settings;
 #[cfg(test)]
 mod tests;
 mod watch;
@@ -34,8 +35,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let options = Options::new("Todo").size(1040.0, 680.0).min_size(760.0, 420.0);
-    match cpui::run(options, app::TodoApp::new(store)) {
+    let app = app::TodoApp::new(store).remember_in(settings::default_file());
+    // The saved text size from the first frame on.
+    let options = Options::new("Todo").size(1040.0, 680.0).min_size(760.0, 420.0).zoom(app.text_size());
+    match cpui::run(options, app) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("md-todo: {e}");
