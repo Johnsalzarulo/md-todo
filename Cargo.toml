@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "A markdown todo app: plain files on disk, a fast window, and a tool agents can use."
+license = "MIT"
 publish = false
 
 [lib]
