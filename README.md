@@ -75,11 +75,15 @@ cargo install --path .
   row. The same choices are in the right click menu.
 - Click a tag to show only the tasks with that tag. Click it again to show them all. The
   Tags menu lists every tag in the list, with a count.
+- Hold ⌘ and click to select several tasks. Hold ⇧ and click to select every task in
+  between. ⌘A selects the whole list. Then pick a priority or a due date on any of them,
+  and it is set on all of them. The right click menu, ⌘D and ⌘⌫ work on all of them too.
+  The tasks change together, in one write to the file.
 - Click a column header to sort.
-- The View menu has two views. Default is one list, the soonest due date first. By priority
-  puts the tasks under a heading for each priority, `P0` first and the tasks without a
-  priority last. Inside a priority the soonest due date is on top and the tasks without a
-  date are last. Everything works the same in both views.
+- The View menu is in the Mac menu bar. It has two views. Default is one list, the soonest
+  due date first. By Priority puts the tasks under a heading for each priority, `P0` first
+  and the tasks without a priority last. Inside a priority the soonest due date is on top
+  and the tasks without a date are last. Everything works the same in both views.
 - The View menu also sets the text size. ⌘+ makes it bigger, ⌘- smaller, and ⌘0 puts it
   back. It scales the whole window, so the rows grow with the text.
 - The window remembers the view and the text size. They are kept in
@@ -104,11 +108,15 @@ Quick due dates, and one tag at a time.
 | --- | --- |
 | ![The menu of quick due dates, open on an overdue task](docs/screenshots/dates.png) | ![The list showing only the tasks tagged eng](docs/screenshots/tags.png) |
 
-The priority menu, and the By priority view.
+The priority menu, and the By Priority view.
 
 | | |
 | --- | --- |
 | ![The menu of priorities, open on a task](docs/screenshots/priority.png) | ![The list grouped under a heading for each priority](docs/screenshots/by-priority.png) |
+
+Several tasks selected with ⌘ clicks. The priority picked here is set on all three.
+
+![Three tasks selected, with the menu of priorities open for all of them](docs/screenshots/several.png)
 
 Done, and dark mode. The window follows your Mac's appearance.
 
@@ -122,8 +130,11 @@ Done, and dark mode. The window follows your Mac's appearance.
 | ⌘F | Search. `#work` matches a tag. |
 | ↩ or ⌘E | Edit the selected task |
 | ⌘↩ | Save the edit |
-| ⌘D | Complete or reopen the selected task |
-| ⌘⌫ | Archive or unarchive the selected task |
+| ⌘ click | Add a task to the selection, or take it out |
+| ⇧ click | Select every task from the last one clicked to this one |
+| ⌘A | Select every task in the list |
+| ⌘D | Complete or reopen the selected tasks |
+| ⌘⌫ | Archive or unarchive the selected tasks |
 | ⌘⌫ or ⌥⌫ in a text field | Delete the word before the cursor |
 | ⌘1 to ⌘4 | Todo, Done, Archive, Problems |
 | ⌘+, ⌘-, ⌘0 | Bigger text, smaller text, the default size |

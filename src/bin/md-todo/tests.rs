@@ -140,6 +140,20 @@ impl Rig {
         self.settle();
     }
 
+    /// A click with Command held, which adds a row to the rows selected or takes it out.
+    fn command_click(&mut self, x: f32, y: f32) {
+        self.ctx.input.command = true;
+        self.click(x, y);
+        self.ctx.input.command = false;
+    }
+
+    /// A click with Shift held, which selects every row from the one last clicked.
+    fn shift_click(&mut self, x: f32, y: f32) {
+        self.ctx.input.shift = true;
+        self.click(x, y);
+        self.ctx.input.shift = false;
+    }
+
     fn right_click(&mut self, x: f32, y: f32) {
         self.ctx.input.pointer = Some((x, y));
         self.frame();
@@ -623,6 +637,13 @@ fn ten_thousand_tasks_by_priority() {
     assert_eq!(rig.app.headings(), ["P0 2499", "P1 2501", "P2 2500", "P3 2500"]);
 }
 
+/// Prints how long `f` takes.
+fn timed(rig: &mut Rig, what: &str, f: impl FnOnce(&mut Rig)) {
+    let start = std::time::Instant::now();
+    f(rig);
+    println!("{what}: {:?}", start.elapsed());
+}
+
 /// A todo.md with ten thousand tasks, a quarter of them in each priority.
 fn ten_thousand() -> String {
     let mut todo = String::from("# Todo\n\n");
@@ -671,6 +692,39 @@ fn ten_thousand_tasks() {
     time("sort by title", &mut |rig| rig.click(84.0, 115.0));
     assert_eq!(rig.titles(md_todo::List::Todo).len(), 10_000);
     assert_eq!(rig.titles(md_todo::List::Done).len(), 1);
+
+    // Several tasks at once. The search is cleared first, so every task is shown.
+    timed(&mut rig, "clear the search", |rig| {
+        rig.shortcut(Shortcut::command('f'));
+        rig.key(Key::SelectAll);
+        rig.key(Key::Backspace);
+    });
+    timed(&mut rig, "select some 200 tasks with a Shift click", |rig| {
+        rig.click(200.0, row_y(0));
+        rig.ctx.input.pointer = Some((500.0, 400.0));
+        rig.ctx.input.scroll = -36.0 * 190.0;
+        rig.frame();
+        rig.shift_click(200.0, row_y(9));
+    });
+    let (picked, before) = (rig.app.picked_titles().len(), rig.read("todo.md").matches(" P3 ").count());
+    assert!((150..=250).contains(&picked), "{picked} tasks are selected");
+    timed(&mut rig, "set the priority of those", |rig| {
+        rig.click(725.0, row_y(9));
+        rig.click(750.0, row_y(9) + 142.0);
+    });
+    // About a quarter of them were P3 already.
+    let after = rig.read("todo.md").matches(" P3 ").count();
+    assert!(after > before + picked / 2 && after <= before + picked, "{before} then {after}");
+    // A click on a row gives the list the keyboard.
+    rig.click(200.0, row_y(3));
+    timed(&mut rig, "select all ten thousand", |rig| rig.key(Key::SelectAll));
+    assert_eq!(rig.app.picked_titles().len(), 10_000);
+    timed(&mut rig, "one idle frame with all selected", |rig| rig.frame());
+    timed(&mut rig, "set the due date of all ten thousand", |rig| {
+        rig.click(830.0, row_y(9));
+        rig.click(850.0, row_y(9) + 57.0);
+    });
+    assert_eq!(rig.read("todo.md").matches(" due:2026-12-28 ").count(), 10_000);
 }
 
 #[test]
@@ -1251,4 +1305,232 @@ fn the_view_menu_changes_the_text_size() {
     rig.click(726.0, 158.0);
     rig.shot("bigger");
     assert_eq!(rig.ctx.zoom(), 1.1);
+}
+
+/// The rows of the seed, from the top: "Renew passport", "Book flights for the offsite", "Call
+/// the dentist", "Review Q1 roadmap draft", "Fix the flaky deploy check" and "Write the launch
+/// blog post".
+#[test]
+fn command_and_shift_clicks_select_several_tasks() {
+    let mut rig = Rig::new("select");
+    rig.click(200.0, row_y(1));
+    rig.command_click(200.0, row_y(3));
+    rig.command_click(200.0, row_y(4));
+    rig.shot("three");
+    assert_eq!(rig.app.picked_titles(), ["Book flights for the offsite", "Review Q1 roadmap draft", "Fix the flaky deploy check"]);
+
+    // A Command click on a selected task takes it out.
+    rig.command_click(200.0, row_y(3));
+    assert_eq!(rig.app.picked_titles(), ["Book flights for the offsite", "Fix the flaky deploy check"]);
+
+    // A plain click selects one task again.
+    rig.click(200.0, row_y(0));
+    assert_eq!(rig.app.picked_titles(), ["Renew passport"]);
+
+    // A Shift click selects every task from there.
+    rig.shift_click(200.0, row_y(2));
+    assert_eq!(rig.app.picked_titles(), ["Renew passport", "Book flights for the offsite", "Call the dentist"]);
+
+    // Taken out one by one, down to none. The task the keys act on is always a selected one.
+    // The first of these clicks is on the row just clicked: it does not open the task.
+    rig.command_click(200.0, row_y(2));
+    assert_eq!(rig.app.selected_title(), Some("Book flights for the offsite"));
+    assert_eq!(rig.app.typed().2, None, "the edit sheet is not open");
+    rig.command_click(200.0, row_y(1));
+    assert_eq!((rig.app.picked_titles(), rig.app.selected_title()), (vec!["Renew passport"], Some("Renew passport")));
+    rig.command_click(200.0, row_y(0));
+    assert_eq!((rig.app.picked_titles(), rig.app.selected_title()), (vec![], None));
+}
+
+#[test]
+fn a_priority_picked_on_one_of_several_tasks_is_set_on_all() {
+    let mut rig = Rig::new("batch-priority");
+    rig.click(200.0, row_y(1));
+    rig.command_click(200.0, row_y(3));
+    rig.command_click(200.0, row_y(4));
+    // The priority of "Review Q1 roadmap draft", one of the three.
+    rig.click(725.0, row_y(3));
+    rig.shot("menu");
+    // "P0", under the line that says how many tasks it is for.
+    rig.click(750.0, row_y(3) + 58.0);
+    rig.shot("p0");
+    assert_eq!(todo_line(&rig, 1), "- [ ] Book flights for the offsite #travel #work P0 due:2026-12-28 created:2026-12-10 id:2");
+    assert_eq!(todo_line(&rig, 2), "- [ ] Review Q1 roadmap draft #work P0 due:2027-01-05 created:2026-12-15 id:3");
+    assert_eq!(todo_line(&rig, 5), "- [ ] Fix the flaky deploy check #work #eng P0 due:2027-02-01 created:2026-12-22 id:6");
+    // The tasks that are not selected are as they were.
+    assert_eq!(todo_line(&rig, 3), "- [ ] Call the dentist #personal due:2026-12-29 created:2026-12-20 id:4");
+    assert_eq!(todo_line(&rig, 4), "- [ ] Write the launch blog post #work #writing P3 created:2026-12-21 id:5");
+
+    // The three are still selected, for the next change: "No priority", at the end of the menu.
+    assert_eq!(rig.app.picked_titles().len(), 3);
+    rig.click(725.0, row_y(4));
+    rig.click(750.0, row_y(4) + 178.0);
+    assert_eq!(todo_line(&rig, 1), "- [ ] Book flights for the offsite #travel #work due:2026-12-28 created:2026-12-10 id:2");
+    assert_eq!(todo_line(&rig, 2), "- [ ] Review Q1 roadmap draft #work due:2027-01-05 created:2026-12-15 id:3");
+    assert_eq!(todo_line(&rig, 5), "- [ ] Fix the flaky deploy check #work #eng due:2027-02-01 created:2026-12-22 id:6");
+}
+
+#[test]
+fn a_due_date_picked_on_one_of_several_tasks_is_set_on_all() {
+    let mut rig = Rig::new("batch-due");
+    // "Call the dentist" is due tomorrow. "Write the launch blog post" has no date.
+    rig.click(200.0, row_y(2));
+    rig.command_click(200.0, row_y(5));
+    rig.click(830.0, row_y(5));
+    rig.shot("menu");
+    // "Today".
+    rig.click(850.0, row_y(5) + 57.0);
+    rig.shot("today");
+    assert_eq!(todo_line(&rig, 3), "- [ ] Call the dentist #personal due:2026-12-28 created:2026-12-20 id:4");
+    assert_eq!(todo_line(&rig, 4), "- [ ] Write the launch blog post #work #writing P3 due:2026-12-28 created:2026-12-21 id:5");
+    // Both moved up the list, and both are still selected.
+    assert_eq!(rig.app.shown()[..4], ["Renew passport", "Book flights for the offsite", "Write the launch blog post", "Call the dentist"]);
+    assert_eq!(rig.app.picked_titles(), ["Write the launch blog post", "Call the dentist"]);
+
+    // "No date", at the end of the menu, takes the date from both.
+    rig.click(830.0, row_y(2));
+    rig.click(850.0, row_y(2) + 150.0);
+    assert_eq!(todo_line(&rig, 3), "- [ ] Call the dentist #personal created:2026-12-20 id:4");
+    assert_eq!(todo_line(&rig, 4), "- [ ] Write the launch blog post #work #writing P3 created:2026-12-21 id:5");
+}
+
+#[test]
+fn a_change_on_a_row_that_is_not_selected_is_for_that_task_alone() {
+    let mut rig = Rig::new("batch-outside");
+    rig.click(200.0, row_y(1));
+    rig.command_click(200.0, row_y(3));
+    // "Renew passport" is not one of the two. Its menu has no line about several tasks.
+    rig.click(725.0, row_y(0));
+    rig.shot("menu");
+    rig.click(750.0, row_y(0) + 34.0);
+    let line = "- [ ] Renew passport #personal P0 due:2026-12-20 created:2026-12-01 id:1 [notes](context/1-renew-passport.md)";
+    assert_eq!(todo_line(&rig, 0), line);
+    assert_eq!(todo_line(&rig, 2), "- [ ] Review Q1 roadmap draft #work P2 due:2027-01-05 created:2026-12-15 id:3");
+    assert_eq!(rig.app.picked_titles(), ["Book flights for the offsite", "Review Q1 roadmap draft"]);
+
+    // The checkbox of a selected task completes that task alone.
+    rig.click(32.0, row_y(1));
+    assert_eq!(rig.titles(md_todo::List::Done).last().unwrap(), "Book flights for the offsite");
+    assert_eq!(rig.titles(md_todo::List::Todo).len(), 5);
+}
+
+#[test]
+fn the_right_click_menu_is_about_every_selected_task() {
+    let mut rig = Rig::new("batch-menu");
+    rig.click(200.0, row_y(3));
+    rig.command_click(200.0, row_y(4));
+    // A right click on one of them keeps both selected.
+    rig.right_click(200.0, row_y(3));
+    assert_eq!(rig.app.picked_titles(), ["Review Q1 roadmap draft", "Fix the flaky deploy check"]);
+    // "Due" opens the quick dates beside the menu.
+    rig.ctx.input.pointer = Some((258.0, row_y(3) + 97.0));
+    rig.settle();
+    rig.settle();
+    rig.shot("due");
+    // "Today".
+    rig.click(450.0, row_y(3) + 101.0);
+    assert_eq!(todo_line(&rig, 2), "- [ ] Review Q1 roadmap draft #work P2 due:2026-12-28 created:2026-12-15 id:3");
+    assert_eq!(todo_line(&rig, 5), "- [ ] Fix the flaky deploy check #work #eng P1 due:2026-12-28 created:2026-12-22 id:6");
+
+    // Due today, they are rows 2 and 3 now. "Archive" moves both.
+    assert_eq!(rig.app.picked_titles(), ["Fix the flaky deploy check", "Review Q1 roadmap draft"]);
+    rig.right_click(200.0, row_y(2));
+    rig.shot("menu");
+    rig.click(258.0, row_y(2) + 125.0);
+    assert_eq!(rig.titles(md_todo::List::Archive)[2..], ["Fix the flaky deploy check", "Review Q1 roadmap draft"]);
+    assert_eq!(rig.titles(md_todo::List::Todo).len(), 4);
+
+    // A right click on a task that is not selected selects it alone.
+    rig.click(200.0, row_y(0));
+    rig.command_click(200.0, row_y(1));
+    rig.right_click(200.0, row_y(3));
+    assert_eq!(rig.app.picked_titles(), ["Write the launch blog post"]);
+}
+
+#[test]
+fn the_keys_complete_and_archive_every_selected_task() {
+    let mut rig = Rig::new("batch-keys");
+    rig.click(200.0, row_y(0));
+    rig.shift_click(200.0, row_y(2));
+    rig.shot("selected");
+    rig.shortcut(Shortcut::command('d'));
+    let done = rig.titles(md_todo::List::Done);
+    assert_eq!(done[2..], ["Renew passport", "Book flights for the offsite", "Call the dentist"]);
+    assert_eq!(rig.app.shown(), ["Review Q1 roadmap draft", "Fix the flaky deploy check", "Write the launch blog post"]);
+    // One task is selected again: the one that took their place.
+    assert_eq!(rig.app.picked_titles(), ["Review Q1 roadmap draft"]);
+
+    rig.click(200.0, row_y(1));
+    rig.command_click(200.0, row_y(2));
+    rig.shortcut(Shortcut::command(Key::Backspace));
+    assert_eq!(rig.titles(md_todo::List::Archive)[2..], ["Fix the flaky deploy check", "Write the launch blog post"]);
+    assert_eq!(rig.titles(md_todo::List::Todo), ["Review Q1 roadmap draft"]);
+}
+
+#[test]
+fn several_tasks_are_selected_across_the_headings() {
+    let mut rig = Rig::with("batch-groups", |seed| seed.write("todo.md", BY_PRIORITY));
+    view_by_priority(&mut rig);
+    // Row 0 is the heading "P0", rows 1 and 2 its tasks. Row 3 is "P1", rows 4 and 5 its tasks.
+    rig.click(200.0, row_y(2));
+    rig.shift_click(200.0, row_y(5));
+    rig.shot("selected");
+    // The heading between them is not a task.
+    assert_eq!(rig.app.picked_titles(), ["P0 no date", "P1 due today", "P1 due in a month"]);
+
+    // Command A selects every task, and no heading.
+    rig.key(Key::SelectAll);
+    assert_eq!(rig.app.picked_titles().len(), 11);
+    rig.click(200.0, row_y(2));
+    rig.shift_click(200.0, row_y(5));
+
+    // "P2", for all three: they change group, and stay selected.
+    rig.click(725.0, row_y(4));
+    rig.click(750.0, row_y(4) + 114.0);
+    rig.shot("moved");
+    assert_eq!(rig.app.headings(), ["P0 1", "P2 6", "No priority 4"]);
+    let mut picked = rig.app.picked_titles();
+    picked.sort_unstable();
+    assert_eq!(picked, ["P0 no date", "P1 due in a month", "P1 due today"]);
+    let todo = rig.read("todo.md");
+    for line in ["P0 no date P2 ", "P1 due today P2 ", "P1 due in a month P2 "] {
+        assert!(todo.contains(line), "{todo}");
+    }
+}
+
+#[test]
+fn what_is_picked_in_the_menu_bar_changes_the_window() {
+    use crate::app::{Layout, TextStep};
+    use crate::menu::Pick;
+
+    let mut rig = Rig::with("menu-bar", |seed| seed.write("todo.md", BY_PRIORITY));
+    rig.app.pretend_menu_bar();
+    rig.settle();
+    rig.shot("no-button");
+    // The View button is not in the window: a click where it was, and where "By priority"
+    // was under it, changes nothing.
+    view_by_priority(&mut rig);
+    assert!(rig.app.headings().is_empty());
+
+    rig.app.pick(Pick::Layout(Layout::ByPriority));
+    rig.settle();
+    assert_eq!(rig.app.headings(), ["P0 2", "P1 2", "P2 3", "No priority 4"]);
+    rig.app.pick(Pick::Text(TextStep::Bigger));
+    rig.settle();
+    assert_eq!((rig.app.text_size(), rig.ctx.zoom()), (1.1, 1.1));
+    rig.app.pick(Pick::Text(TextStep::Default));
+    rig.app.pick(Pick::Layout(Layout::Default));
+    rig.settle();
+    assert_eq!(rig.app.text_size(), 1.0);
+    assert!(rig.app.headings().is_empty());
+}
+
+#[test]
+fn the_menu_bar_greys_out_a_text_size_that_changes_nothing() {
+    use crate::app::{TEXT_SIZES, TextStep, can_step};
+
+    let (smallest, biggest) = (TEXT_SIZES[0], TEXT_SIZES[TEXT_SIZES.len() - 1]);
+    assert!(can_step(TextStep::Bigger, 1.0) && can_step(TextStep::Smaller, 1.0) && !can_step(TextStep::Default, 1.0));
+    assert!(!can_step(TextStep::Bigger, biggest) && can_step(TextStep::Default, biggest));
+    assert!(!can_step(TextStep::Smaller, smallest) && can_step(TextStep::Bigger, smallest));
 }

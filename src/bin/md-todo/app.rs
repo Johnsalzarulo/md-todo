@@ -4,6 +4,7 @@
 //! copy. Every change goes through the store, which reads the files fresh, and hands back
 //! what is now on disk.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,6 +86,27 @@ pub enum TextStep {
     Default,
 }
 
+/// Whether the text can take this step from `size`. A step that changes nothing is greyed out
+/// in the menus.
+pub fn can_step(step: TextStep, size: f32) -> bool {
+    match step {
+        TextStep::Bigger => size < TEXT_SIZES[TEXT_SIZES.len() - 1],
+        TextStep::Smaller => size > TEXT_SIZES[0],
+        TextStep::Default => size != TEXT_SIZE,
+    }
+}
+
+/// Where the View options are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewOptions {
+    /// Behind a button in the window.
+    Window,
+    /// In the menu bar, once the window opens and there is one.
+    Wanted,
+    /// In the menu bar.
+    MenuBar,
+}
+
 /// A row of the table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Row {
@@ -126,19 +148,26 @@ struct Edit {
     title_missing: bool,
 }
 
+/// The tasks a change is for.
+enum Target {
+    One(TaskRef),
+    /// Every task selected, when several are.
+    Picked,
+}
+
 /// Something the user asked for this frame. Collected while the interface is declared and
 /// run after it, when nothing borrows the lists any more.
 enum Action {
     Add,
-    Complete(TaskRef),
-    Reopen(TaskRef),
-    Archive(TaskRef),
-    Unarchive(TaskRef),
+    Complete(Target),
+    Reopen(Target),
+    Archive(Target),
+    Unarchive(Target),
     Edit(Item),
     Save,
     /// Sets the due date, or clears it.
-    SetDue(TaskRef, Option<Date>),
-    SetPriority(TaskRef, Option<Priority>),
+    SetDue(Target, Option<Date>),
+    SetPriority(Target, Option<Priority>),
     SetLayout(Layout),
     TextSize(TextStep),
     /// Shows only the tasks with this tag, or all of them again when it is already the one
@@ -164,12 +193,24 @@ pub struct TodoApp {
     text_size: f32,
     /// The file the layout and the text size are kept in between runs, if any.
     settings: Option<PathBuf>,
+    view_options: ViewOptions,
+    /// The layout and the text size the menu bar last showed.
+    menu_shows: Option<(Layout, f32)>,
     /// The rows shown: the tasks searched, then sorted, with a heading over each group when
     /// the layout has groups.
     rows: Vec<Row>,
+    /// The row last chosen. The keys and the menus start from it.
     selected: Option<usize>,
     /// The id of the selected task, so that the selection follows it when the rows change.
     selected_id: Option<u32>,
+    /// Every row selected: the one last chosen, and the ones a Command or Shift click added.
+    picked: BTreeSet<usize>,
+    /// The same rows in order, when more than one task is selected. A change made from one
+    /// of them is made to all of them.
+    several: Vec<usize>,
+    /// The ids of the tasks selected, in order, so that they stay selected when the rows
+    /// change.
+    picked_ids: Vec<u32>,
     sort: Option<Sort>,
     quick_add: String,
     search: String,
@@ -218,9 +259,14 @@ impl TodoApp {
             layout: Layout::Default,
             text_size: TEXT_SIZE,
             settings: None,
+            view_options: ViewOptions::Window,
+            menu_shows: None,
             rows: Vec::new(),
             selected: None,
             selected_id: None,
+            picked: BTreeSet::new(),
+            several: Vec::new(),
+            picked_ids: Vec::new(),
             sort: None,
             quick_add: String::new(),
             search: String::new(),
@@ -251,6 +297,53 @@ impl TodoApp {
         }
         self.settings = file;
         self
+    }
+
+    /// Puts the View options in the Mac menu bar, in place of the button in the window. Where
+    /// there is no menu bar, the button stays.
+    pub fn with_menu_bar(mut self) -> TodoApp {
+        self.view_options = ViewOptions::Wanted;
+        self
+    }
+
+    /// As if the View options were in the menu bar. For pictures and tests, which have no
+    /// menu bar.
+    #[cfg(test)]
+    pub fn pretend_menu_bar(&mut self) {
+        self.view_options = ViewOptions::MenuBar;
+    }
+
+    /// Does what an item of the menu bar asks for.
+    pub fn pick(&mut self, pick: crate::menu::Pick) {
+        match pick {
+            crate::menu::Pick::Layout(layout) => self.set_layout(layout),
+            crate::menu::Pick::Text(step) => self.step_text_size(step),
+        }
+    }
+
+    /// Acts on what was picked in the menu bar, and keeps its check mark in step.
+    fn menu_bar(&mut self, ui: &Ui<'_>) {
+        if self.view_options == ViewOptions::Wanted {
+            self.view_options = match crate::menu::install(ui.waker()) {
+                true => ViewOptions::MenuBar,
+                false => ViewOptions::Window,
+            };
+            // For checking by hand that a pick in the menu bar reaches a real window.
+            if let Some(title) = std::env::var_os("MD_TODO_MENU_PICK") {
+                eprintln!("md-todo: {}", crate::menu::choose(&title.to_string_lossy()));
+            }
+        }
+        if self.view_options != ViewOptions::MenuBar {
+            return;
+        }
+        for pick in crate::menu::take_picks() {
+            self.pick(pick);
+        }
+        let now = (self.layout, self.text_size);
+        if self.menu_shows != Some(now) {
+            crate::menu::show(now.0, now.1);
+            self.menu_shows = Some(now);
+        }
     }
 
     /// How much the whole window is scaled, text and all.
@@ -319,6 +412,17 @@ impl TodoApp {
     }
 
     /// The title of the selected task.
+    /// The titles of the tasks selected, from the top.
+    #[cfg(test)]
+    pub fn picked_titles(&self) -> Vec<&str> {
+        let Some(list) = self.view.list() else {
+            return Vec::new();
+        };
+        let items = self.snapshot.list(list);
+        let tasks = self.picked.iter().filter_map(|&row| self.rows.get(row)?.task());
+        tasks.map(|index| items[index].task.title.as_str()).collect()
+    }
+
     #[cfg(test)]
     pub fn selected_title(&self) -> Option<&str> {
         self.selected_item().map(|item| item.task.title.as_str())
@@ -340,6 +444,7 @@ impl TodoApp {
         self.view = view;
         self.selected = None;
         self.selected_id = None;
+        self.picked_ids.clear();
         self.sort = None;
         self.refresh_rows();
     }
@@ -389,6 +494,8 @@ impl TodoApp {
         let Some(list) = self.view.list() else {
             self.rows.clear();
             self.selected = None;
+            self.picked.clear();
+            self.several.clear();
             return;
         };
         let items = self.snapshot.list(list);
@@ -433,8 +540,27 @@ impl TodoApp {
         let kept = self.selected.filter(|_| !rows.is_empty()).map(|row| row.min(rows.len() - 1));
         // A heading is never selected. The task under it is, and every heading has one.
         let kept = kept.map(|row| if rows[row].task().is_some() { row } else { row + 1 });
-        self.selected = followed.or(kept);
-        self.selected_id = self.selected.and_then(|row| rows[row].task()).and_then(|i| items[i].task.id);
+        let mut selected = followed.or(kept);
+        // Tasks selected together stay selected while two of them are still shown.
+        let id_at = |row: usize| rows[row].task().and_then(|i| items[i].task.id);
+        let mut picked = BTreeSet::new();
+        if self.picked_ids.len() > 1 {
+            let was_picked = |row: &usize| id_at(*row).is_some_and(|id| self.picked_ids.binary_search(&id).is_ok());
+            picked.extend((0..rows.len()).filter(was_picked));
+        }
+        match picked.len() > 1 {
+            // The row last chosen is one of them.
+            true if selected.is_none_or(|row| !picked.contains(&row)) => selected = picked.first().copied(),
+            true => {}
+            false => picked = selected.into_iter().collect(),
+        }
+        let mut ids: Vec<u32> = picked.iter().filter_map(|&row| id_at(row)).collect();
+        ids.sort_unstable();
+        self.selected = selected;
+        self.selected_id = selected.and_then(id_at);
+        self.several = if picked.len() > 1 { picked.iter().copied().collect() } else { Vec::new() };
+        self.picked = picked;
+        self.picked_ids = ids;
         self.rows = rows;
     }
 
@@ -500,17 +626,17 @@ impl TodoApp {
         let Some(item) = self.selected_item() else {
             return;
         };
+        // With several tasks selected, the keys below change all of them.
+        let target = || target_of(!self.several.is_empty(), item);
         if ui.shortcut_pressed(Shortcut::command('d')) {
-            let task = item.task_ref();
-            *action = Some(if item.task.done { Action::Reopen(task) } else { Action::Complete(task) });
+            *action = Some(if item.task.done { Action::Reopen(target()) } else { Action::Complete(target()) });
         }
         if ui.shortcut_pressed(Shortcut::command('e')) {
             *action = Some(Action::Edit(item.clone()));
         }
         // In a text field, Command Backspace deletes a word. It must not also archive a task.
         if !typing && ui.shortcut_pressed(Shortcut::command(Key::Backspace)) {
-            let task = item.task_ref();
-            *action = Some(if item.list == List::Archive { Action::Unarchive(task) } else { Action::Archive(task) });
+            *action = Some(if item.list == List::Archive { Action::Unarchive(target()) } else { Action::Archive(target()) });
         }
     }
 
@@ -530,25 +656,28 @@ impl TodoApp {
             });
             ui.spacer();
             if let Some(list) = self.view.list() {
-                let layout = self.layout;
-                let button = ui.button("View").outline().icon_end(IconName::ChevronDown);
-                let button = button.tooltip("Choose how the list is laid out").response();
-                let text_size = self.text_size;
-                let picked = ui.dropdown_menu(&button).align(Align::End).children(|ui| {
-                    let mut picked = None;
-                    for choice in Layout::ALL {
-                        let item = ui.menu_item(choice.label()).when(choice == layout, |item| item.checked(true));
-                        if item.clicked() {
-                            picked = Some(Action::SetLayout(choice));
+                // On a Mac the View options are in the menu bar.
+                if self.view_options == ViewOptions::Window {
+                    let layout = self.layout;
+                    let button = ui.button("View").outline().icon_end(IconName::ChevronDown);
+                    let button = button.tooltip("Choose how the list is laid out").response();
+                    let text_size = self.text_size;
+                    let picked = ui.dropdown_menu(&button).align(Align::End).children(|ui| {
+                        let mut picked = None;
+                        for choice in Layout::ALL {
+                            let item = ui.menu_item(choice.label()).when(choice == layout, |item| item.checked(true));
+                            if item.clicked() {
+                                picked = Some(Action::SetLayout(choice));
+                            }
                         }
+                        ui.menu_separator();
+                        let step = ui.submenu("Text size").children(|ui| text_size_menu(ui, text_size));
+                        picked.or(step.flatten().map(Action::TextSize))
+                    });
+                    self.menu_seen |= picked.is_some();
+                    if let Some(Some(picked)) = picked {
+                        *action = Some(picked);
                     }
-                    ui.menu_separator();
-                    let step = ui.submenu("Text size").children(|ui| text_size_menu(ui, text_size));
-                    picked.or(step.flatten().map(Action::TextSize))
-                });
-                self.menu_seen |= picked.is_some();
-                if let Some(Some(picked)) = picked {
-                    *action = Some(picked);
                 }
                 let tag = self.tag.as_deref();
                 // Plain while it shows every tag, filled while it shows one.
@@ -661,6 +790,10 @@ impl TodoApp {
             TableColumn::new("").w(72),
         ];
         let selected = self.selected;
+        let several = &self.several;
+        // Whether a row is one of several tasks selected together.
+        let together = |row: usize| several.binary_search(&row).is_ok();
+        let picked = || several.iter().filter_map(|&row| rows.get(row)?.task()).map(|index| &items[index].task);
         let filter = self.tag.as_deref();
         let (date_menu, priority_menu) = (self.date_menu, self.priority_menu);
         let (mut date_menu_now, mut priority_menu_now) = (None, None);
@@ -671,6 +804,7 @@ impl TodoApp {
             .h_fill()
             .row_height(ROW_HEIGHT)
             .selected(&mut self.selected)
+            .selection(&mut self.picked)
             .sort(&mut self.sort)
             .show(|row, i| {
                 let index = match rows[i] {
@@ -696,12 +830,14 @@ impl TodoApp {
                 // row's own buttons is still over the row.
                 let place = row.response().rect();
                 let active = selected == Some(i) || pointer.is_some_and(|(x, y)| place.contains(x, y));
+                // A priority or a date picked on one of several selected rows is for all of them.
+                let all = together(i);
                 row.cell(|ui| {
                     first_cell(ui, |ui| {
                         let mut done = task.done;
                         let label = if done { "Mark incomplete" } else { "Mark complete" };
                         if ui.checkbox(&mut done, "").aria_label(label).changed() {
-                            let task = item.task_ref();
+                            let task = Target::One(item.task_ref());
                             *action = Some(if done { Action::Complete(task) } else { Action::Reopen(task) });
                         }
                     });
@@ -765,12 +901,19 @@ impl TodoApp {
                         None => {}
                     });
                     ui.tooltip(&button, "Set the priority");
-                    let chosen = ui.dropdown_menu(&button).children(|ui| priority_choices(ui, task.priority));
+                    let chosen = ui.dropdown_menu(&button).children(|ui| match all {
+                        true => {
+                            ui.menu_label(format_args!("{} tasks", several.len()));
+                            let (priority, any) = shared(picked().map(|task| task.priority));
+                            priority_choices(ui, priority, any)
+                        }
+                        false => priority_choices(ui, task.priority, task.priority.is_some()),
+                    });
                     if chosen.is_some() {
                         priority_menu_now = Some(index);
                     }
                     if let Some(Some(priority)) = chosen {
-                        *action = Some(Action::SetPriority(item.task_ref(), priority));
+                        *action = Some(Action::SetPriority(target_of(all, item), priority));
                     }
                 });
                 match (list, date_shown(list, task)) {
@@ -792,12 +935,19 @@ impl TodoApp {
                             None => {}
                         });
                         ui.tooltip(&button, "Set the due date");
-                        let chosen = ui.dropdown_menu(&button).children(|ui| due_menu(ui, today, due));
+                        let chosen = ui.dropdown_menu(&button).children(|ui| match all {
+                            true => {
+                                ui.menu_label(format_args!("{} tasks", several.len()));
+                                let (due, any) = shared(picked().map(|task| task.due));
+                                due_menu(ui, today, due, any, false)
+                            }
+                            false => due_menu(ui, today, due, due.is_some(), true),
+                        });
                         if chosen.is_some() {
                             date_menu_now = Some(index);
                         }
                         match chosen.flatten() {
-                            Some(DueChoice::Date(date)) => *action = Some(Action::SetDue(item.task_ref(), date)),
+                            Some(DueChoice::Date(date)) => *action = Some(Action::SetDue(target_of(all, item), date)),
                             Some(DueChoice::Pick) => *action = Some(Action::Edit(item.clone())),
                             None => {}
                         }
@@ -822,7 +972,7 @@ impl TodoApp {
                             _ => ("Archive", IconName::Archive),
                         };
                         if ui.button(label).ghost().small().icon(icon).icon_only().tooltip(label).clicked() {
-                            let task = item.task_ref();
+                            let task = Target::One(item.task_ref());
                             *action = Some(match list {
                                 List::Archive => Action::Unarchive(task),
                                 _ => Action::Archive(task),
@@ -833,9 +983,13 @@ impl TodoApp {
             });
 
         let task_at = |row: usize| rows.get(row).and_then(|row| row.task()).map(|i| &items[i]);
-        if let Some(item) = table.activated().and_then(task_at) {
+        // Two Command or Shift clicks in a row change the selection twice. They are not a
+        // double click that opens a task.
+        let selecting = ui.input().command || ui.input().shift;
+        if let Some(item) = table.activated().filter(|_| !selecting).and_then(task_at) {
             *action = Some(Action::Edit(item.clone()));
         }
+        let mut changed = table.changed();
         // A heading is never selected. A click on one, or a key that lands on one, selects the
         // task under it. A step up from that task goes on to the task over the heading.
         if let Some(row) = self.selected
@@ -843,46 +997,80 @@ impl TodoApp {
             && row + 1 < rows.len()
         {
             let up = row > 0 && selected == Some(row + 1);
-            self.selected = Some(if up { row - 1 } else { row + 1 });
+            let to = if up { row - 1 } else { row + 1 };
+            self.selected = Some(to);
+            self.picked.insert(to);
+            changed = true;
             ui.request_repaint();
         }
-        // A right click selects its row first, so the menu is about the selected task.
+        if changed {
+            // Shift and Command A take in the headings between the tasks. They are not tasks.
+            self.picked.retain(|&row| task_at(row).is_some());
+            // The row last chosen is one of the rows selected. When a Command click takes it
+            // out, the nearest row still selected is the one last chosen.
+            if let Some(row) = self.selected
+                && !self.picked.contains(&row)
+            {
+                let nearest = self.picked.range(..row).next_back().or(self.picked.range(row..).next());
+                self.selected = nearest.copied();
+            }
+            self.selected_id = self.selected.and_then(task_at).and_then(|item| item.task.id);
+            self.several = if self.picked.len() > 1 { self.picked.iter().copied().collect() } else { Vec::new() };
+            self.picked_ids = self.picked.iter().filter_map(|&row| task_at(row)?.task.id).collect();
+            self.picked_ids.sort_unstable();
+        }
+        // A right click selects its row first, so the menu is about the selected task. A right
+        // click on one of several selected tasks keeps them, and the menu is about them all.
+        let several = &self.several;
         let chosen = self.selected.and_then(task_at);
+        let all = self.selected.is_some_and(|row| several.binary_search(&row).is_ok());
         let menu = ui.context_menu(&table.response()).children(|ui| {
             let Some(item) = chosen else {
                 return;
             };
-            let task = item.task_ref();
-            if ui.menu_item("Edit").icon(IconName::Edit).shortcut(Shortcut::command('e')).clicked() {
+            let target = || target_of(all, item);
+            if all {
+                ui.menu_label(format_args!("{} tasks", several.len()));
+            } else if ui.menu_item("Edit").icon(IconName::Edit).shortcut(Shortcut::command('e')).clicked() {
                 *action = Some(Action::Edit(item.clone()));
             }
             let (label, toggled) = match item.task.done {
-                true => ("Mark incomplete", Action::Reopen(task.clone())),
-                false => ("Mark complete", Action::Complete(task.clone())),
+                true => ("Mark incomplete", Action::Reopen(target())),
+                false => ("Mark complete", Action::Complete(target())),
             };
             if ui.menu_item(label).icon(IconName::Check).shortcut(Shortcut::command('d')).clicked() {
                 *action = Some(toggled);
             }
             if list == List::Todo {
-                let priority = ui.submenu("Priority").icon(IconName::Flag);
-                if let Some(Some(priority)) = priority.children(|ui| priority_choices(ui, item.task.priority)) {
-                    *action = Some(Action::SetPriority(task.clone(), priority));
+                let tasks = || several.iter().filter_map(|&row| task_at(row)).map(|item| &item.task);
+                let (priority, any) = match all {
+                    true => shared(tasks().map(|task| task.priority)),
+                    false => (item.task.priority, item.task.priority.is_some()),
+                };
+                let menu = ui.submenu("Priority").icon(IconName::Flag);
+                if let Some(Some(priority)) = menu.children(|ui| priority_choices(ui, priority, any)) {
+                    *action = Some(Action::SetPriority(target(), priority));
                 }
-                let due = ui.submenu("Due").icon(IconName::Calendar);
-                match due.children(|ui| due_menu(ui, today, item.task.due)).flatten() {
-                    Some(DueChoice::Date(date)) => *action = Some(Action::SetDue(task.clone(), date)),
+                let (due, any) = match all {
+                    true => shared(tasks().map(|task| task.due)),
+                    false => (item.task.due, item.task.due.is_some()),
+                };
+                let menu = ui.submenu("Due").icon(IconName::Calendar);
+                // Any other date is picked in the edit sheet, which is about one task.
+                match menu.children(|ui| due_menu(ui, today, due, any, !all)).flatten() {
+                    Some(DueChoice::Date(date)) => *action = Some(Action::SetDue(target(), date)),
                     Some(DueChoice::Pick) => *action = Some(Action::Edit(item.clone())),
                     None => {}
                 }
             }
             let (label, icon, moved) = match list {
-                List::Archive => ("Unarchive", IconName::Undo, Action::Unarchive(task)),
-                _ => ("Archive", IconName::Archive, Action::Archive(task)),
+                List::Archive => ("Unarchive", IconName::Undo, Action::Unarchive(target())),
+                _ => ("Archive", IconName::Archive, Action::Archive(target())),
             };
             if ui.menu_item(label).icon(icon).shortcut(Shortcut::command(Key::Backspace)).clicked() {
                 *action = Some(moved);
             }
-            if let Some(link) = &item.task.notes {
+            if !all && let Some(link) = &item.task.notes {
                 ui.menu_separator();
                 if ui.menu_item("Open notes file").icon(IconName::ExternalLink).clicked() {
                     *action = Some(Action::OpenNotes(link.clone()));
@@ -894,9 +1082,6 @@ impl TodoApp {
         self.date_menu = date_menu_now;
         self.priority_menu = priority_menu_now;
         let sort_changed = table.sort_changed();
-        if table.changed() {
-            self.selected_id = self.selected.and_then(task_at).and_then(|item| item.task.id);
-        }
         if sort_changed {
             self.refresh_rows();
         }
@@ -922,11 +1107,16 @@ impl TodoApp {
                 *action = Some(Action::OpenFolder);
             }
             ui.spacer();
-            let hint = match self.view {
-                View::Problems => "",
-                _ => "⌘N new   ⌘F search   ↩ edit   ⌘D done   ⌘⌫ archive",
-            };
-            ui.text(hint).text_sm().muted();
+            match (self.view, self.several.len()) {
+                (View::Problems, _) => {}
+                (_, 0) => {
+                    ui.text("⌘N new   ⌘F search   ↩ edit   ⌘D done   ⌘⌫ archive").text_sm().muted();
+                }
+                // The keys that change every task selected.
+                (_, count) => {
+                    ui.text(format_args!("{count} tasks selected   ⌘D done   ⌘⌫ archive")).text_sm().muted();
+                }
+            }
         });
     }
 
@@ -1082,7 +1272,36 @@ impl TodoApp {
         Ok(snapshot)
     }
 
+    /// The tasks a change is for.
+    fn targets(&self, target: Target) -> Vec<TaskRef> {
+        match (target, self.view.list()) {
+            (Target::One(task), _) => vec![task],
+            (Target::Picked, Some(list)) => {
+                let items = self.snapshot.list(list);
+                let tasks = self.several.iter().filter_map(|&row| self.rows.get(row)?.task());
+                tasks.map(|index| items[index].task_ref()).collect()
+            }
+            (Target::Picked, None) => Vec::new(),
+        }
+    }
+
     fn run(&mut self, action: Action, ui: &mut Ui<'_>) {
+        // A change to one task may move it in the list. The selection goes with it.
+        match &action {
+            Action::SetDue(Target::One(task), _) | Action::SetPriority(Target::One(task), _) => {
+                self.selected_id = task.id.or(self.selected_id);
+            }
+            // Tasks that leave the list together: the task that comes to where the first of
+            // them was is selected.
+            Action::Complete(Target::Picked)
+            | Action::Reopen(Target::Picked)
+            | Action::Archive(Target::Picked)
+            | Action::Unarchive(Target::Picked) => {
+                self.selected = self.several.first().copied();
+                self.selected_id = None;
+            }
+            _ => {}
+        }
         let store = &self.store;
         let result = match action {
             Action::Edit(item) => {
@@ -1115,6 +1334,8 @@ impl TodoApp {
                 };
                 match store.add(task) {
                     Ok((id, snapshot)) => {
+                        // The new task is selected, alone.
+                        self.picked_ids.clear();
                         self.selected_id = Some(id);
                         Ok(Some(snapshot))
                     }
@@ -1126,14 +1347,12 @@ impl TodoApp {
                 }
             }
             Action::Save => self.save_edit(ui),
-            Action::SetDue(task, due) => {
-                // The task may move in the list. The selection goes with it.
-                self.selected_id = task.id.or(self.selected_id);
+            Action::SetDue(target, due) => {
                 let patch = Patch {
                     due: Some(due),
                     ..Patch::default()
                 };
-                store.update(&task, &patch).map(Some)
+                store.update_all(&self.targets(target), &patch).map(Some)
             }
             Action::SetLayout(layout) => {
                 self.set_layout(layout);
@@ -1143,18 +1362,17 @@ impl TodoApp {
                 self.step_text_size(step);
                 return;
             }
-            Action::SetPriority(task, priority) => {
-                self.selected_id = task.id.or(self.selected_id);
+            Action::SetPriority(target, priority) => {
                 let patch = Patch {
                     priority: Some(priority),
                     ..Patch::default()
                 };
-                store.update(&task, &patch).map(Some)
+                store.update_all(&self.targets(target), &patch).map(Some)
             }
-            Action::Complete(task) => store.complete(&task).map(Some),
-            Action::Reopen(task) => store.reopen(&task).map(Some),
-            Action::Archive(task) => store.archive(&task).map(Some),
-            Action::Unarchive(task) => store.unarchive(&task).map(Some),
+            Action::Complete(target) => store.complete_all(&self.targets(target)).map(Some),
+            Action::Reopen(target) => store.reopen_all(&self.targets(target)).map(Some),
+            Action::Archive(target) => store.archive_all(&self.targets(target)).map(Some),
+            Action::Unarchive(target) => store.unarchive_all(&self.targets(target)).map(Some),
             Action::LinkNotes(task, link) => store.link_notes(&task, &link).map(Some),
             Action::UnlinkNotes(task) => store.unlink_notes(&task).map(Some),
             Action::Renumber(task) => store.renumber(&task).map(|(_, snapshot)| Some(snapshot)),
@@ -1220,15 +1438,10 @@ fn cell_button<'a>(ui: &mut Ui<'a>, content: impl FnOnce(&mut Ui<'a>)) -> Respon
 /// The choices of the text size. Returns the one picked.
 fn text_size_menu(ui: &mut Ui<'_>, size: f32) -> Option<TextStep> {
     let mut picked = None;
-    let (smallest, biggest) = (TEXT_SIZES[0], TEXT_SIZES[TEXT_SIZES.len() - 1]);
-    let choices = [
-        ("Bigger", '+', TextStep::Bigger, size >= biggest),
-        ("Smaller", '-', TextStep::Smaller, size <= smallest),
-        ("Default size", '0', TextStep::Default, size == TEXT_SIZE),
-    ];
+    let choices = [("Bigger", '+', TextStep::Bigger), ("Smaller", '-', TextStep::Smaller), ("Default size", '0', TextStep::Default)];
     ui.menu_label(format_args!("{:.0}%", size * 100.0));
-    for (label, key, step, off) in choices {
-        if ui.menu_item(label).shortcut(Shortcut::command(key)).disabled(off).clicked() {
+    for (label, key, step) in choices {
+        if ui.menu_item(label).shortcut(Shortcut::command(key)).disabled(!can_step(step, size)).clicked() {
             picked = Some(step);
         }
     }
@@ -1252,9 +1465,32 @@ fn priority_badge(ui: &mut Ui<'_>, priority: Priority) {
     };
 }
 
-/// The menu of priorities for a task that has `priority`. Returns the one picked: `Some(None)`
-/// is no priority.
-fn priority_choices(ui: &mut Ui<'_>, priority: Option<Priority>) -> Option<Option<Priority>> {
+/// The tasks a change made on `item`'s row is for: all the tasks selected when `all`, else
+/// that one task.
+fn target_of(all: bool, item: &Item) -> Target {
+    match all {
+        true => Target::Picked,
+        false => Target::One(item.task_ref()),
+    }
+}
+
+/// What several tasks have in one field: the value they all share, if they share one, and
+/// whether any of them has a value.
+fn shared<T: Copy + PartialEq>(mut values: impl Iterator<Item = Option<T>>) -> (Option<T>, bool) {
+    let Some(first) = values.next() else {
+        return (None, false);
+    };
+    let (mut same, mut any) = (true, first.is_some());
+    for value in values {
+        same &= value == first;
+        any |= value.is_some();
+    }
+    (first.filter(|_| same), any)
+}
+
+/// The menu of priorities for tasks that all have `priority`, or that differ when it is
+/// `None` and `any` of them has one. Returns the one picked: `Some(None)` is no priority.
+fn priority_choices(ui: &mut Ui<'_>, priority: Option<Priority>, any: bool) -> Option<Option<Priority>> {
     let mut picked = None;
     for choice in Priority::ALL {
         // The priority the task has now is checked. Picking it again changes nothing.
@@ -1263,7 +1499,7 @@ fn priority_choices(ui: &mut Ui<'_>, priority: Option<Priority>) -> Option<Optio
             picked = Some(Some(choice));
         }
     }
-    if priority.is_some() {
+    if any {
         ui.menu_separator();
         if ui.menu_item("No priority").clicked() {
             picked = Some(None);
@@ -1283,8 +1519,9 @@ enum DueChoice {
     Pick,
 }
 
-/// The menu of quick due dates for a task due on `due`. Returns what was picked.
-fn due_menu(ui: &mut Ui<'_>, today: Date, due: Option<Date>) -> Option<DueChoice> {
+/// The menu of quick due dates for tasks that are all due on `due`, or that differ when it is
+/// `None` and `any` of them has a date. `pick` offers any other date. Returns what was picked.
+fn due_menu(ui: &mut Ui<'_>, today: Date, due: Option<Date>, any: bool, pick: bool) -> Option<DueChoice> {
     let mut choice = None;
     for (label, days) in QUICK_DATES {
         let date = today + Days::new(days);
@@ -1294,11 +1531,13 @@ fn due_menu(ui: &mut Ui<'_>, today: Date, due: Option<Date>) -> Option<DueChoice
             choice = Some(DueChoice::Date(Some(date)));
         }
     }
-    ui.menu_separator();
-    if ui.menu_item("Pick a date").clicked() {
+    if pick || any {
+        ui.menu_separator();
+    }
+    if pick && ui.menu_item("Pick a date").clicked() {
         choice = Some(DueChoice::Pick);
     }
-    if due.is_some() && ui.menu_item("No date").clicked() {
+    if any && ui.menu_item("No date").clicked() {
         choice = Some(DueChoice::Date(None));
     }
     choice
@@ -1471,6 +1710,7 @@ impl App for TodoApp {
         self.menu_open = std::mem::take(&mut self.menu_seen);
         let mut action = None;
         self.shortcuts(ui, &mut action);
+        self.menu_bar(ui);
         // The text size is a zoom of the whole window, so the rows and the buttons grow with
         // the text.
         if ui.zoom() != self.text_size {

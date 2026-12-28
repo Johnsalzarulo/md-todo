@@ -94,6 +94,8 @@ fn demo(name: &'static str, theme: Theme, more: impl FnOnce(&Seed)) -> Rig {
     });
     // The pictures are drawn on a throwaway folder. They show the usual one.
     rig.app.show_folder_as("~/_todos");
+    // As on a Mac, where the View options are in the menu bar and not in the window.
+    rig.app.pretend_menu_bar();
     rig.settle();
     rig
 }
@@ -264,6 +266,17 @@ fn screenshots() {
     rig.ctx.input.pointer = None;
     rig.settle();
     save(&rig, &out.join("by-priority.png"), false);
+
+    // Three tasks selected with Command clicks, and the priorities open for all of them, with
+    // the pointer on "P1".
+    let mut rig = demo("shot-several", Theme::light(), |_| {});
+    rig.click(300.0, row_y(4));
+    rig.command_click(300.0, row_y(6));
+    rig.command_click(300.0, row_y(7));
+    rig.click(725.0, row_y(6));
+    rig.ctx.input.pointer = Some((750.0, row_y(6) + 86.0));
+    rig.settle();
+    save(&rig, &out.join("several.png"), false);
 
     // The same list in dark mode, as the window opens.
     let rig = demo("shot-dark", Theme::dark(), |_| {});

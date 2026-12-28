@@ -588,11 +588,29 @@ impl Store {
         })
     }
 
+    /// Makes one change to each of `tasks`, and writes them together: all of them, or none
+    /// when one of them cannot be found.
+    fn each(&self, tasks: &[TaskRef], change: impl Fn(&mut Docs, List, usize) -> Result<()>) -> Result<Snapshot> {
+        self.change(|docs| {
+            for task in tasks {
+                // Found afresh for each task: a task moved before it shifts the ones after.
+                let (list, index) = docs.locate(task)?;
+                change(docs, list, index)?;
+            }
+            Ok(())
+        })
+        .map(|((), snapshot)| snapshot)
+    }
+
     /// Changes some fields of a task.
     pub fn update(&self, task: &TaskRef, patch: &Patch) -> Result<Snapshot> {
+        self.update_all(std::slice::from_ref(task), patch)
+    }
+
+    /// Changes the same fields of several tasks, in one write.
+    pub fn update_all(&self, tasks: &[TaskRef], patch: &Patch) -> Result<Snapshot> {
         let today = self.today();
-        self.change(|docs| {
-            let (list, index) = docs.locate(task)?;
+        self.each(tasks, |docs, list, index| {
             let mut changed = docs.entry(list, index).task.clone();
             patch.apply(&mut changed);
             sanitize(&mut changed, today);
@@ -602,18 +620,21 @@ impl Store {
             docs.set(list, index, changed);
             Ok(())
         })
-        .map(|((), snapshot)| snapshot)
     }
 
     /// Marks a task complete: it moves from todo to done. An archived task stays archived.
     pub fn complete(&self, task: &TaskRef) -> Result<Snapshot> {
+        self.complete_all(std::slice::from_ref(task))
+    }
+
+    /// Marks several tasks complete, in one write.
+    pub fn complete_all(&self, tasks: &[TaskRef]) -> Result<Snapshot> {
         let today = self.today();
         let done = |task: &mut Task| {
             task.done = true;
             task.done_on = task.done_on.or(Some(today));
         };
-        self.change(|docs| {
-            let (list, index) = docs.locate(task)?;
+        self.each(tasks, |docs, list, index| {
             match list {
                 List::Todo => docs.transfer(list, index, List::Done, done),
                 List::Done => {}
@@ -625,17 +646,20 @@ impl Store {
             }
             Ok(())
         })
-        .map(|((), snapshot)| snapshot)
     }
 
     /// Marks a task incomplete: it moves from done back to todo.
     pub fn reopen(&self, task: &TaskRef) -> Result<Snapshot> {
+        self.reopen_all(std::slice::from_ref(task))
+    }
+
+    /// Marks several tasks incomplete, in one write.
+    pub fn reopen_all(&self, tasks: &[TaskRef]) -> Result<Snapshot> {
         let open = |task: &mut Task| {
             task.done = false;
             task.done_on = None;
         };
-        self.change(|docs| {
-            let (list, index) = docs.locate(task)?;
+        self.each(tasks, |docs, list, index| {
             match list {
                 List::Done => docs.transfer(list, index, List::Todo, open),
                 List::Todo => {}
@@ -647,34 +671,39 @@ impl Store {
             }
             Ok(())
         })
-        .map(|((), snapshot)| snapshot)
     }
 
     /// Moves a task from todo or done to the archive. Its checkbox is kept, so that
     /// unarchiving knows where it came from.
     pub fn archive(&self, task: &TaskRef) -> Result<Snapshot> {
+        self.archive_all(std::slice::from_ref(task))
+    }
+
+    /// Moves several tasks to the archive, in one write.
+    pub fn archive_all(&self, tasks: &[TaskRef]) -> Result<Snapshot> {
         let today = self.today();
-        self.change(|docs| {
-            let (list, index) = docs.locate(task)?;
+        self.each(tasks, |docs, list, index| {
             if list != List::Archive {
                 docs.transfer(list, index, List::Archive, |task| task.archived_on = Some(today));
             }
             Ok(())
         })
-        .map(|((), snapshot)| snapshot)
     }
 
     /// Moves a task out of the archive: to done when it is ticked, else to todo.
     pub fn unarchive(&self, task: &TaskRef) -> Result<Snapshot> {
-        self.change(|docs| {
-            let (list, index) = docs.locate(task)?;
+        self.unarchive_all(std::slice::from_ref(task))
+    }
+
+    /// Moves several tasks out of the archive, in one write.
+    pub fn unarchive_all(&self, tasks: &[TaskRef]) -> Result<Snapshot> {
+        self.each(tasks, |docs, list, index| {
             if list == List::Archive {
                 let to = if docs.entry(list, index).task.done { List::Done } else { List::Todo };
                 docs.transfer(list, index, to, |task| task.archived_on = None);
             }
             Ok(())
         })
-        .map(|((), snapshot)| snapshot)
     }
 
     /// Where a notes link leads, when it stays inside the todo folder.
@@ -1249,6 +1278,47 @@ pub(crate) mod tests {
         temp.write("done.md", "# Done\n\n");
         assert!(matches!(store.archive(&shown), Err(Error::NotFound(_))));
         assert_eq!(temp.read("archive.md"), "# Archive\n\n");
+    }
+
+    #[test]
+    fn several_tasks_change_in_one_write_or_not_at_all() {
+        let temp = Temp::new();
+        let store = &temp.0;
+        for title in ["One", "Two", "Three"] {
+            store.add(titled(title)).unwrap();
+        }
+        let refs = |ids: &[u32]| ids.iter().map(|&id| TaskRef::id(id)).collect::<Vec<_>>();
+        let titles = |list: List| {
+            let snapshot = store.load().unwrap();
+            snapshot.list(list).iter().map(|item| item.task.title.clone()).collect::<Vec<_>>()
+        };
+        let urgent = Patch {
+            priority: Some(Some(Priority::P0)),
+            ..Patch::default()
+        };
+        store.update_all(&refs(&[1, 3]), &urgent).unwrap();
+        let todo = temp.read("todo.md");
+        assert!(todo.contains("One P0 ") && todo.contains("Three P0 ") && !todo.contains("Two P0"), "{todo}");
+
+        // One of them is not there: the change is refused, and nothing is written.
+        assert!(matches!(store.update_all(&refs(&[2, 9]), &urgent), Err(Error::NotFound(_))));
+        assert!(matches!(store.complete_all(&refs(&[2, 9])), Err(Error::NotFound(_))));
+        assert!(matches!(store.archive_all(&refs(&[2, 9])), Err(Error::NotFound(_))));
+        assert_eq!(temp.read("todo.md"), todo);
+        assert_eq!(temp.read("done.md"), "# Done\n\n");
+        assert_eq!(temp.read("archive.md"), "# Archive\n\n");
+
+        store.complete_all(&refs(&[1, 2])).unwrap();
+        assert_eq!((titles(List::Todo), titles(List::Done)), (vec!["Three".to_string()], vec!["One".to_string(), "Two".to_string()]));
+        store.archive_all(&refs(&[1, 3])).unwrap();
+        assert_eq!(titles(List::Archive), ["One", "Three"]);
+        assert_eq!((titles(List::Todo), titles(List::Done)), (vec![], vec!["Two".to_string()]));
+        // A ticked task goes back to done, and the other to todo.
+        store.unarchive_all(&refs(&[1, 3])).unwrap();
+        assert_eq!((titles(List::Todo), titles(List::Done)), (vec!["Three".to_string()], vec!["Two".to_string(), "One".to_string()]));
+        store.reopen_all(&refs(&[1, 2])).unwrap();
+        assert_eq!(titles(List::Todo), ["Three", "One", "Two"]);
+        assert!(titles(List::Done).is_empty() && titles(List::Archive).is_empty());
     }
 
     #[test]
