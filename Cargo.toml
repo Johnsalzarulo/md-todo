@@ -1,0 +1,31 @@
+[package]
+name = "md-todo"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "A markdown todo app: plain files on disk, a fast window, and a tool agents can use."
+publish = false
+
+[lib]
+name = "md_todo"
+path = "src/lib.rs"
+
+# The command line tool. It never touches the UI code.
+[[bin]]
+name = "todo"
+path = "src/bin/todo.rs"
+
+# The window.
+[[bin]]
+name = "md-todo"
+path = "src/bin/md-todo/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4", features = ["derive"] }
+cpui = "0.4.3"
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

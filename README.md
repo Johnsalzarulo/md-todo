@@ -1,0 +1,162 @@
+# md-todo
+
+A todo list that lives in plain markdown files. You can use it three ways, and they all work
+on the same files at the same time:
+
+- A fast native window, built in Rust with [cpui](https://cpui.io).
+- A command line tool called `todo`, made for scripts and AI agents.
+- Any text editor.
+
+## The folder
+
+Everything is in `~/_todos`:
+
+```text
+~/_todos/
+  todo.md       open tasks
+  done.md       completed tasks
+  archive.md    tasks you put away
+  context/      one notes file per task that has notes
+  AGENTS.md     how the folder works, written for agents
+```
+
+A task is one line:
+
+```markdown
+- [ ] Renew passport #personal P1 due:2026-12-22 created:2026-12-01 id:42 [notes](context/42-renew-passport.md)
+```
+
+- `#tag` is a tag. A task can have many.
+- `P0` to `P3` is the priority. `P0` is the most urgent.
+- `due:YYYY-MM-DD` is the due date.
+- `id:42` is the task's id. The app assigns it. It never changes.
+- `[notes](...)` links to a markdown file with the task's notes.
+
+To use another folder, pass `--dir PATH` or set `MD_TODO_DIR`.
+
+## Build
+
+You need Rust 1.89 or newer.
+
+```bash
+cargo build --release
+```
+
+That builds two programs in `target/release`: `md-todo` (the window) and `todo` (the tool).
+
+To get a Mac app for the Dock:
+
+```bash
+scripts/bundle.sh
+```
+
+That builds `target/Todo.app`. Run `scripts/bundle.sh install` to also copy it to
+`/Applications`.
+
+To put `todo` on your PATH:
+
+```bash
+cargo install --path .
+```
+
+## The window
+
+- Type in the top field and press Enter to add a task. Details go in the same line:
+  `Book flights #travel P1 due:fri`.
+- Tick a box to complete a task. Untick it in Done to reopen it.
+- Double click a task, or press Enter, to edit it. The edit sheet has the notes.
+- Hover a row for the edit and archive buttons. Right click for a menu.
+- Click a column header to sort.
+- The Problems view shows up only when something is out of step, such as a notes file that
+  no task links to. Each problem has a button that fixes it.
+
+The window reloads when the files change. Edit `todo.md` in your editor, or let an agent run
+`todo add`, and the window shows it within a moment.
+
+| Keys | What they do |
+| --- | --- |
+| ⌘N | New task |
+| ⌘F | Search. `#work` matches a tag. |
+| ↩ or ⌘E | Edit the selected task |
+| ⌘↩ | Save the edit |
+| ⌘D | Complete or reopen the selected task |
+| ⌘⌫ | Archive or unarchive the selected task |
+| ⌘1 to ⌘4 | Todo, Done, Archive, Problems |
+| ⌘R | Read the files again |
+
+## The `todo` tool
+
+```text
+todo                                  list open tasks
+todo list all --json                  every task, as JSON
+todo show 42                          one task with its notes
+todo add "Book flights #travel P1 due:2027-01-10"
+todo edit 42 --title "New title" --priority P0 --due fri --tag work --untag home
+todo done 42
+todo reopen 42
+todo archive 42
+todo unarchive 42
+todo note 42 "Found a cheaper fare."  add a paragraph to the notes
+todo check                            list problems
+todo check --fix                      repair what is safe to repair
+```
+
+Add `--json` to `list`, `show`, `add`, and `check` for output a program can read.
+
+## Working with agents
+
+Point an agent at `~/_todos`. `AGENTS.md` in that folder tells it the format, the commands,
+and the rules for editing by hand. The file is written once and never replaced, so you can
+change it.
+
+## How it keeps your tasks safe
+
+- It reads before it writes. Every change reads the files fresh, finds its task again, and
+  changes only that line. Nothing is written from an old copy in memory.
+- It never writes over a newer save. Right before writing, it checks that the files are
+  still what it read. If your editor saved in between, it makes the change again on top of
+  your save.
+- It swaps files in whole. A crash cannot leave half a file.
+- A move between two files writes the file that gains the task first. A crash can leave a
+  task in both files. It cannot leave it in neither.
+- Lines it does not understand are kept exactly as they are.
+- There is no delete. Archive is the way out. To delete a task for good, remove its line in
+  an editor.
+
+## Tests
+
+```bash
+cargo test
+```
+
+The tests cover the format, the store, and the window. The window tests draw real frames
+in memory, send keys and clicks, and then read the files.
+
+Set `MD_TODO_SHOTS` to a folder to save a picture of the window at each step:
+
+```bash
+MD_TODO_SHOTS=/tmp/shots cargo test --bin md-todo
+```
+
+To time the window with 10,000 tasks:
+
+```bash
+cargo test --release --bin md-todo -- --ignored --nocapture
+```
+
+## The code
+
+```text
+src/model.rs            a task and its parts
+src/format.rs           reading and writing task lines
+src/store.rs            the folder on disk and every change to it
+src/check.rs            finding and fixing problems
+src/view.rs             sorting and search
+src/agents.rs           the text of AGENTS.md
+src/bin/todo.rs         the command line tool
+src/bin/md-todo/        the window
+scripts/bundle.sh       builds Todo.app
+scripts/icon.py         draws the app icon
+```
+
+The library never touches the window code. The window and the tool are thin layers over it.
