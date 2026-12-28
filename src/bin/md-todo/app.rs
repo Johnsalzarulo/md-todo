@@ -7,10 +7,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use chrono::Datelike;
-use cpui::{App, IconName, Key, Shortcut, Sort, SortDirection, TableColumn, ToastPosition, Ui};
+use chrono::{Datelike, Days};
+use cpui::{
+    Align, App, CursorIcon, IconName, Key, Response, Shortcut, Sort, SortDirection, TableColumn, ToastPosition, Ui,
+};
 use md_todo::model::clean_tag;
-use md_todo::view::{default_order, matches, none_last};
+use md_todo::view::{default_order, has_tag, matches, none_last, same_tag, tag_counts};
 use md_todo::{Date, Issue, Item, List, Patch, Priority, Snapshot, Store, Task, TaskRef};
 
 const EDIT_DIALOG: &str = "edit";
@@ -67,6 +69,11 @@ enum Action {
     Unarchive(TaskRef),
     Edit(Item),
     Save,
+    /// Sets the due date, or clears it.
+    SetDue(TaskRef, Option<Date>),
+    /// Shows only the tasks with this tag, or all of them again when it is already the one
+    /// shown. `None` shows all.
+    FilterTag(Option<String>),
     OpenNotes(String),
     OpenFolder,
     LinkNotes(TaskRef, String),
@@ -90,6 +97,19 @@ pub struct TodoApp {
     sort: Option<Sort>,
     quick_add: String,
     search: String,
+    /// The tag the lists are narrowed to, without its `#`.
+    tag: Option<String>,
+    /// The task whose date menu is open, as a position in the current list. Its date cell
+    /// keeps its look while the pointer is on the menu.
+    date_menu: Option<usize>,
+    /// Whether a menu of the window was open when it was last drawn. A row under a menu is
+    /// not under the pointer.
+    menu_open: bool,
+    /// The same for the frame being drawn, gathered as its menus are declared.
+    menu_seen: bool,
+    /// Command or Option with Backspace was pressed in a text field this frame, and no field
+    /// has acted on it yet.
+    delete_word: bool,
     edit: Option<Edit>,
     /// A message to show once, and whether it is an error.
     message: Option<(String, bool)>,
@@ -123,6 +143,11 @@ impl TodoApp {
             sort: None,
             quick_add: String::new(),
             search: String::new(),
+            tag: None,
+            date_menu: None,
+            menu_open: false,
+            menu_seen: false,
+            delete_word: false,
             edit: None,
             message: None,
             focus: Some(Focus::QuickAdd),
@@ -146,6 +171,22 @@ impl TodoApp {
     #[cfg(test)]
     pub fn show_folder_as(&mut self, folder: &str) {
         self.folder = folder.to_string();
+    }
+
+    /// The titles of the tasks shown, from the top.
+    #[cfg(test)]
+    pub fn shown(&self) -> Vec<&str> {
+        let Some(list) = self.view.list() else {
+            return Vec::new();
+        };
+        let items = self.snapshot.list(list);
+        self.rows.iter().map(|&i| items[i].task.title.as_str()).collect()
+    }
+
+    /// What the quick add field, the search field, and the title field of the edit sheet hold.
+    #[cfg(test)]
+    pub fn typed(&self) -> (&str, &str, Option<&str>) {
+        (&self.quick_add, &self.search, self.edit.as_ref().map(|edit| edit.title.as_str()))
     }
 
     /// Says that the files changed, as the watcher thread does.
@@ -198,9 +239,11 @@ impl TodoApp {
             return;
         };
         let items = self.snapshot.list(list);
-        let query = self.search.trim();
-        let mut rows: Vec<usize> =
-            (0..items.len()).filter(|&i| query.is_empty() || matches(&items[i], query)).collect();
+        let (query, tag) = (self.search.trim(), self.tag.as_deref());
+        let shown = |item: &Item| {
+            tag.is_none_or(|tag| has_tag(item, tag)) && (query.is_empty() || matches(item, query))
+        };
+        let mut rows: Vec<usize> = (0..items.len()).filter(|&i| shown(&items[i])).collect();
         let by_default = |a: &usize, b: &usize| default_order(list, &items[*a], &items[*b]);
         match self.sort {
             None => rows.sort_by(by_default),
@@ -242,6 +285,13 @@ impl TodoApp {
     /// triggers one.
     fn shortcuts(&mut self, ui: &mut Ui<'_>, action: &mut Option<Action>) {
         let typing = std::mem::take(&mut self.typing);
+        // In a text field, Command or Option with Backspace deletes the word before the caret.
+        // The key is taken here, before the field sees it as a plain Backspace.
+        let word_keys = [Shortcut::command(Key::Backspace), Shortcut::new(Key::Backspace).alt()];
+        self.delete_word = typing && ui.input().shortcuts.iter().any(|shortcut| word_keys.contains(shortcut));
+        if self.delete_word {
+            ui.take_key(Key::Backspace);
+        }
         if self.edit.is_some() {
             // Asked of the raw input: a focused button or select would otherwise keep the
             // Enter for itself. The key is taken so that the notes do not get a new line.
@@ -278,20 +328,19 @@ impl TodoApp {
         if ui.shortcut_pressed(Shortcut::command('e')) {
             *action = Some(Action::Edit(item.clone()));
         }
-        // In a text field, Command Backspace deletes to the start of the line. It must not
-        // also archive a task.
+        // In a text field, Command Backspace deletes a word. It must not also archive a task.
         if !typing && ui.shortcut_pressed(Shortcut::command(Key::Backspace)) {
             let task = item.task_ref();
             *action = Some(if item.list == List::Archive { Action::Unarchive(task) } else { Action::Archive(task) });
         }
     }
 
-    fn toolbar(&mut self, ui: &mut Ui<'_>) {
+    fn toolbar(&mut self, ui: &mut Ui<'_>, action: &mut Option<Action>) {
         let counts = List::ALL.map(|list| self.snapshot.list(list).len());
         let problems = self.issues.len();
         let before = self.view;
         let mut searched = false;
-        ui.row().w_fill().gap(10).items_center().children(|ui| {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.segmented(&mut self.view).aria_label("List").children(|group| {
                 group.item(View::Todo, "Todo").badge(counts[0]);
                 group.item(View::Done, "Done").badge(counts[1]);
@@ -301,7 +350,25 @@ impl TodoApp {
                 }
             });
             ui.spacer();
-            if self.view != View::Problems {
+            if let Some(list) = self.view.list() {
+                let tag = self.tag.as_deref();
+                // Plain while it shows every tag, filled while it shows one.
+                let button = match tag {
+                    Some(tag) => ui.button(format_args!("#{tag}")),
+                    None => ui.button("Tags").outline(),
+                };
+                let button = button.icon_end(IconName::ChevronDown).tooltip("Show the tasks with one tag").response();
+                // The tags are counted only while the menu is open.
+                let items = self.snapshot.list(list);
+                let picked = ui.dropdown_menu(&button).align(Align::End).children(|ui| tag_menu(ui, items, tag));
+                self.menu_seen |= picked.is_some();
+                if let Some(Some(picked)) = picked {
+                    *action = Some(Action::FilterTag(picked));
+                }
+                let clear = "Show every tag";
+                if tag.is_some() && ui.button(clear).ghost().icon(IconName::Close).icon_only().tooltip(clear).clicked() {
+                    *action = Some(Action::FilterTag(None));
+                }
                 let search = ui
                     .text_input(&mut self.search)
                     .placeholder("Search")
@@ -311,6 +378,7 @@ impl TodoApp {
                     .response();
                 searched = search.changed();
                 self.typing |= search.focused();
+                word_delete(ui, &search, &self.search, &mut self.delete_word);
                 if self.focus == Some(Focus::Search) {
                     ui.focus(&search);
                     self.focus = None;
@@ -336,6 +404,7 @@ impl TodoApp {
                 .w_fill()
                 .response();
             self.typing |= input.focused();
+            word_delete(ui, &input, &self.quick_add, &mut self.delete_word);
             let empty = self.quick_add.trim().is_empty();
             let add = ui.button("Add").primary().disabled(empty).clicked();
             if (input.submitted() || add) && !empty {
@@ -355,11 +424,16 @@ impl TodoApp {
         let items = self.snapshot.list(list);
         let rows = &self.rows;
         if rows.is_empty() {
-            let (title, hint) = match (items.is_empty(), list) {
-                (false, _) => ("No matches", "No task in this list matches the search."),
-                (true, List::Todo) => ("Nothing to do", "Type a task above and press Enter."),
-                (true, List::Done) => ("Nothing done yet", "Completed tasks show up here."),
-                (true, List::Archive) => ("The archive is empty", "Archived tasks show up here."),
+            let searched = !self.search.trim().is_empty();
+            let (title, hint) = match (items.is_empty(), list, &self.tag) {
+                (false, _, Some(tag)) if searched => {
+                    ("No matches", format!("No task with the tag #{tag} matches the search."))
+                }
+                (false, _, Some(tag)) => ("No matches", format!("No task in this list has the tag #{tag}.")),
+                (false, _, None) => ("No matches", "No task in this list matches the search.".to_string()),
+                (true, List::Todo, _) => ("Nothing to do", "Type a task above and press Enter.".to_string()),
+                (true, List::Done, _) => ("Nothing done yet", "Completed tasks show up here.".to_string()),
+                (true, List::Archive, _) => ("The archive is empty", "Archived tasks show up here.".to_string()),
             };
             ui.column().fill().center().children(|ui| {
                 ui.empty(title).description(hint);
@@ -382,8 +456,11 @@ impl TodoApp {
             TableColumn::new("").w(72),
         ];
         let selected = self.selected;
-        // The pointer, unless the edit sheet covers the table.
-        let pointer = ui.pointer().filter(|_| self.edit.is_none());
+        let filter = self.tag.as_deref();
+        let date_menu = self.date_menu;
+        let mut date_menu_now = None;
+        // The pointer, unless the edit sheet or a menu covers the table.
+        let pointer = ui.pointer().filter(|_| self.edit.is_none() && !self.menu_open);
         let table = ui
             .table(&columns, rows.len())
             .h_fill()
@@ -420,7 +497,28 @@ impl TodoApp {
                 row.cell(|ui| {
                     ui.row().gap(4).children(|ui| {
                         for tag in &task.tags {
-                            ui.badge(tag);
+                            let on = filter.is_some_and(|filter| same_tag(filter, tag));
+                            // Drawn as a badge, which itself takes no clicks. The tag shown
+                            // now is in the accent color.
+                            let (fill, text) = match on {
+                                true => (theme.background.mix(theme.accent, 0.24), theme.accent),
+                                false => (theme.muted, theme.foreground),
+                            };
+                            let chip = ui.row().px(8).py(2).rounded_full().bg(fill);
+                            let chip = chip.hover(|style| style.bg(fill.mix(theme.foreground, 0.1)));
+                            let (_, chip) = chip.children_with_response(|ui| {
+                                ui.text(tag).text_sm().text_color(text);
+                            });
+                            if chip.hovered() {
+                                ui.set_cursor(CursorIcon::Pointer);
+                            }
+                            match on {
+                                true => ui.tooltip(&chip, "Show every tag"),
+                                false => ui.tooltip(&chip, format_args!("Show only #{tag}")),
+                            }
+                            if chip.clicked() {
+                                *action = Some(Action::FilterTag(Some(tag.clone())));
+                            }
                         }
                     });
                 });
@@ -432,14 +530,45 @@ impl TodoApp {
                         None => return,
                     };
                 });
-                match date_shown(list, task) {
-                    Some(date) if list == List::Todo && task.overdue(today) => {
-                        row.text(short_date(date, today)).text_color(theme.danger);
-                    }
-                    Some(date) => {
+                match (list, date_shown(list, task)) {
+                    // A due date is a button that opens the quick dates.
+                    (List::Todo, due) => row.cell(|ui| {
+                        let open = date_menu == Some(rows[i]);
+                        // Pulled left by its padding, so the date lines up with the heading.
+                        let button = ui.row().h(24).px(6).gap(4).items_center().rounded_md().ml(-6);
+                        let button = button.hover(|style| style.bg(theme.muted));
+                        let (_, button) = button.children_with_response(|ui| match due {
+                            Some(date) if task.overdue(today) => {
+                                ui.text(short_date(date, today)).text_color(theme.danger);
+                            }
+                            Some(date) => {
+                                ui.text(short_date(date, today)).muted();
+                            }
+                            // A task without a date shows the way to set one only on its own row.
+                            None if active || open => {
+                                ui.icon(IconName::Calendar).size(14).text_color(theme.muted_foreground);
+                                ui.text("Set").text_sm().muted();
+                            }
+                            None => {}
+                        });
+                        if button.hovered() {
+                            ui.set_cursor(CursorIcon::Pointer);
+                        }
+                        ui.tooltip(&button, "Set the due date");
+                        let chosen = ui.dropdown_menu(&button).children(|ui| due_menu(ui, today, due));
+                        if chosen.is_some() {
+                            date_menu_now = Some(rows[i]);
+                        }
+                        match chosen.flatten() {
+                            Some(DueChoice::Date(date)) => *action = Some(Action::SetDue(item.task_ref(), date)),
+                            Some(DueChoice::Pick) => *action = Some(Action::Edit(item.clone())),
+                            None => {}
+                        }
+                    }),
+                    (_, Some(date)) => {
                         row.text(short_date(date, today)).muted();
                     }
-                    None => {
+                    (_, None) => {
                         row.text("");
                     }
                 }
@@ -473,7 +602,7 @@ impl TodoApp {
         }
         // A right click selects its row first, so the menu is about the selected task.
         let chosen = self.selected.and_then(|row| rows.get(row)).map(|&i| &items[i]);
-        ui.context_menu(&table.response()).children(|ui| {
+        let menu = ui.context_menu(&table.response()).children(|ui| {
             let Some(item) = chosen else {
                 return;
             };
@@ -487,6 +616,14 @@ impl TodoApp {
             };
             if ui.menu_item(label).icon(IconName::Check).shortcut(Shortcut::command('d')).clicked() {
                 *action = Some(toggled);
+            }
+            if list == List::Todo {
+                let due = ui.submenu("Due").icon(IconName::Calendar);
+                match due.children(|ui| due_menu(ui, today, item.task.due)).flatten() {
+                    Some(DueChoice::Date(date)) => *action = Some(Action::SetDue(task.clone(), date)),
+                    Some(DueChoice::Pick) => *action = Some(Action::Edit(item.clone())),
+                    None => {}
+                }
             }
             let (label, icon, moved) = match list {
                 List::Archive => ("Unarchive", IconName::Undo, Action::Unarchive(task)),
@@ -503,6 +640,8 @@ impl TodoApp {
             }
         });
 
+        self.menu_seen |= menu.is_some() || date_menu_now.is_some();
+        self.date_menu = date_menu_now;
         let sort_changed = table.sort_changed();
         if table.changed() {
             self.selected_id = self.selected.and_then(|row| self.rows.get(row)).and_then(|&i| items[i].task.id);
@@ -541,6 +680,9 @@ impl TodoApp {
     }
 
     fn edit_dialog(&mut self, ui: &mut Ui<'_>, action: &mut Option<Action>) {
+        let today = self.today;
+        // Kept apart from `self` while the sheet borrows the fields being edited.
+        let (mut typing, mut delete_word) = (false, self.delete_word);
         let Some(edit) = &mut self.edit else {
             return;
         };
@@ -560,11 +702,16 @@ impl TodoApp {
                 if input.changed() {
                     edit.title_missing = false;
                 }
+                typing |= input.focused();
+                word_delete(ui, &input, &edit.title, &mut delete_word);
             });
             ui.field("Tags").children(|ui| {
-                save |= ui.text_input(&mut edit.tags).placeholder("work travel").w_fill().submitted();
+                let input = ui.text_input(&mut edit.tags).placeholder("work travel").w_fill().response();
+                save |= input.submitted();
+                typing |= input.focused();
+                word_delete(ui, &input, &edit.tags, &mut delete_word);
             });
-            ui.row().w_fill().gap(12).children(|ui| {
+            ui.row().w_fill().gap(12).items_start().children(|ui| {
                 ui.field("Priority").children(|ui| {
                     ui.select(&mut edit.priority, &priorities).w(170);
                 });
@@ -573,6 +720,13 @@ impl TodoApp {
                         ui.date_picker(&mut edit.due).placeholder("No date").w(150);
                         if edit.due.is_some() && ui.button("Clear").ghost().small().clicked() {
                             edit.due = None;
+                        }
+                    });
+                    ui.row().gap(4).children(|ui| {
+                        for (label, days) in QUICK_DATES {
+                            if ui.button(label).outline().small().clicked() {
+                                edit.due = to_picker(today + Days::new(days));
+                            }
                         }
                     });
                 });
@@ -593,7 +747,9 @@ impl TodoApp {
                         }
                     });
                     let hint = "Markdown. Saved to its own file in context/.";
-                    ui.textarea(&mut edit.notes).placeholder(hint).mono().w_fill().h_fill();
+                    let input = ui.textarea(&mut edit.notes).placeholder(hint).mono().w_fill().h_fill().response();
+                    typing |= input.focused();
+                    word_delete(ui, &input, &edit.notes, &mut delete_word);
                 }
             }
             ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -603,6 +759,8 @@ impl TodoApp {
                 save |= ui.button("Save").primary().clicked();
             });
         });
+        self.typing |= typing;
+        self.delete_word = delete_word;
         if save {
             *action = Some(Action::Save);
         } else if cancel || ui.dialog_dismissed(EDIT_DIALOG) || !ui.is_dialog_open(EDIT_DIALOG) {
@@ -621,7 +779,7 @@ impl TodoApp {
             title: task.title.clone(),
             tags: task.tags.join(" "),
             priority: task.priority,
-            due: task.due.and_then(|date| cpui::Date::new(date.year(), date.month() as u8, date.day() as u8)),
+            due: task.due.and_then(to_picker),
             notes_before: notes.clone(),
             notes,
             notes_problem,
@@ -691,6 +849,13 @@ impl TodoApp {
                 open(store.dir());
                 return;
             }
+            Action::FilterTag(tag) => {
+                // Asking for the tag already shown is asking to see every tag again.
+                let shown = |tag: &String| self.tag.as_deref().is_some_and(|now| same_tag(now, tag));
+                self.tag = tag.filter(|tag| !shown(tag));
+                self.refresh_rows();
+                return;
+            }
             Action::Add => {
                 let text = std::mem::take(&mut self.quick_add);
                 let task = Task {
@@ -710,6 +875,15 @@ impl TodoApp {
                 }
             }
             Action::Save => self.save_edit(ui),
+            Action::SetDue(task, due) => {
+                // The task may move in the list. The selection goes with it.
+                self.selected_id = task.id.or(self.selected_id);
+                let patch = Patch {
+                    due: Some(due),
+                    ..Patch::default()
+                };
+                store.update(&task, &patch).map(Some)
+            }
             Action::Complete(task) => store.complete(&task).map(Some),
             Action::Reopen(task) => store.reopen(&task).map(Some),
             Action::Archive(task) => store.archive(&task).map(Some),
@@ -743,6 +917,119 @@ fn date_shown(list: List, task: &Task) -> Option<Date> {
         List::Todo => task.due,
         List::Done => task.done_on,
         List::Archive => task.archived_on,
+    }
+}
+
+/// The due dates one click away, as days from today.
+const QUICK_DATES: [(&str, u64); 3] = [("Today", 0), ("Tomorrow", 1), ("1 week", 7)];
+
+/// What was picked in the menu of quick due dates.
+enum DueChoice {
+    /// This date, or no date.
+    Date(Option<Date>),
+    /// Any other date, picked in the edit sheet.
+    Pick,
+}
+
+/// The menu of quick due dates for a task due on `due`. Returns what was picked.
+fn due_menu(ui: &mut Ui<'_>, today: Date, due: Option<Date>) -> Option<DueChoice> {
+    let mut choice = None;
+    for (label, days) in QUICK_DATES {
+        let date = today + Days::new(days);
+        // The date the task has now is checked. Picking it again changes nothing.
+        let item = ui.menu_item(label).when(due == Some(date), |item| item.checked(true));
+        if item.clicked() && due != Some(date) {
+            choice = Some(DueChoice::Date(Some(date)));
+        }
+    }
+    ui.menu_separator();
+    if ui.menu_item("Pick a date").clicked() {
+        choice = Some(DueChoice::Pick);
+    }
+    if due.is_some() && ui.menu_item("No date").clicked() {
+        choice = Some(DueChoice::Date(None));
+    }
+    choice
+}
+
+/// The menu of the tags in `items`, with the one shown now checked. Returns the tag picked:
+/// `Some(None)` is every tag.
+fn tag_menu(ui: &mut Ui<'_>, items: &[Item], shown: Option<&str>) -> Option<Option<String>> {
+    let mut picked = None;
+    if ui.menu_item("Every tag").when(shown.is_none(), |item| item.checked(true)).clicked() {
+        picked = Some(None);
+    }
+    let mut tags = tag_counts(items);
+    // The tag shown may be on no task of this list. It is listed anyway, so it can be turned off.
+    if let Some(shown) = shown
+        && !tags.iter().any(|(tag, _)| same_tag(tag, shown))
+    {
+        tags.insert(0, (shown.to_string(), 0));
+    }
+    if tags.is_empty() {
+        ui.menu_label("No task in this list has a tag");
+        return picked;
+    }
+    ui.menu_separator();
+    for (n, (tag, count)) in tags.into_iter().enumerate() {
+        ui.key(n, |ui| {
+            let on = shown.is_some_and(|shown| same_tag(shown, &tag));
+            let item = ui.menu_item(format_args!("#{tag}  ·  {count}")).when(on, |item| item.checked(true));
+            if item.clicked() {
+                picked = Some(Some(tag));
+            }
+        });
+    }
+    picked
+}
+
+/// A date as the date picker holds it.
+fn to_picker(date: Date) -> Option<cpui::Date> {
+    cpui::Date::new(date.year(), date.month() as u8, date.day() as u8)
+}
+
+/// Where the word before `caret` starts: back over spaces and punctuation, then back over
+/// letters and digits. An apostrophe inside a word is part of it.
+pub fn word_start(text: &str, caret: usize) -> usize {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut start = caret;
+    let mut before = text[..caret].char_indices().rev().peekable();
+    while let Some(&(at, c)) = before.peek()
+        && !is_word(c)
+    {
+        start = at;
+        before.next();
+    }
+    while let Some(&(at, c)) = before.peek() {
+        let inside = matches!(c, '\'' | '’') && text[..at].chars().next_back().is_some_and(is_word);
+        if !is_word(c) && !inside {
+            break;
+        }
+        start = at;
+        before.next();
+    }
+    start
+}
+
+/// Deletes the word before the caret of the text field `input`, or its selection, when the
+/// keys for that were pressed and the field has the keyboard.
+fn word_delete(ui: &mut Ui<'_>, input: &Response, text: &str, pressed: &mut bool) {
+    if !*pressed || !input.focused() {
+        return;
+    }
+    *pressed = false;
+    let Some(selection) = ui.text_selection(input) else {
+        return;
+    };
+    let mut range = selection.range();
+    if range.end > text.len() || !text.is_char_boundary(range.start) || !text.is_char_boundary(range.end) {
+        return;
+    }
+    if range.is_empty() {
+        range.start = word_start(text, range.end);
+    }
+    if !range.is_empty() {
+        ui.replace_text(input, range, "");
     }
 }
 
@@ -829,10 +1116,11 @@ impl App for TodoApp {
         if self.changed.swap(false, Ordering::Relaxed) && self.store.stamp() != self.snapshot.stamp {
             self.reload();
         }
+        self.menu_open = std::mem::take(&mut self.menu_seen);
         let mut action = None;
         self.shortcuts(ui, &mut action);
         ui.column().fill().p(12).gap(10).children(|ui| {
-            self.toolbar(ui);
+            self.toolbar(ui, &mut action);
             match self.view {
                 View::Problems => self.problems(ui, &mut action),
                 _ => {

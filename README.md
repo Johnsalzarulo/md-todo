@@ -68,6 +68,11 @@ cargo install --path .
 - Tick a box to complete a task. Untick it in Done to reopen it.
 - Double click a task, or press Enter, to edit it. The edit sheet has the notes.
 - Hover a row for the edit and archive buttons. Right click for a menu.
+- Click a due date to set it to today, tomorrow, or a week from today. It works on a task
+  that already has a date, so an overdue task is two clicks from next week. The same
+  choices are in the right click menu and in the edit sheet.
+- Click a tag to show only the tasks with that tag. Click it again to show them all. The
+  Tags menu lists every tag in the list, with a count.
 - Click a column header to sort.
 - The Problems view shows up only when something is out of step, such as a notes file that
   no task links to. Each problem has a button that fixes it.
@@ -83,6 +88,12 @@ The Problems view, after some careless hand edits.
 
 ![The Problems view with four problems and a fix button for each](docs/screenshots/problems.png)
 
+Quick due dates, and one tag at a time.
+
+| | |
+| --- | --- |
+| ![The menu of quick due dates, open on an overdue task](docs/screenshots/dates.png) | ![The list showing only the tasks tagged eng](docs/screenshots/tags.png) |
+
 Done, and dark mode. The window follows your Mac's appearance.
 
 | | |
@@ -97,6 +108,7 @@ Done, and dark mode. The window follows your Mac's appearance.
 | ⌘↩ | Save the edit |
 | ⌘D | Complete or reopen the selected task |
 | ⌘⌫ | Archive or unarchive the selected task |
+| ⌘⌫ or ⌥⌫ in a text field | Delete the word before the cursor |
 | ⌘1 to ⌘4 | Todo, Done, Archive, Problems |
 | ⌘R | Read the files again |
 

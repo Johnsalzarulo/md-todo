@@ -458,7 +458,7 @@ fn the_right_click_menu_acts_on_the_row_under_it() {
     rig.right_click(200.0, row_y(2));
     rig.shot("menu");
     // "Archive" in the menu.
-    rig.click(258.0, 298.0);
+    rig.click(258.0, 326.0);
     rig.shot("archived");
     assert_eq!(rig.titles(md_todo::List::Archive).last().unwrap(), "Call the dentist");
     assert_eq!(rig.titles(md_todo::List::Todo).len(), 5);
@@ -706,4 +706,206 @@ fn a_failed_save_keeps_the_sheet_open() {
     rig.key(Key::Escape);
     rig.shot("closed");
     assert_eq!(rig.read("todo.md"), without);
+}
+
+/// Line `n` of todo.md, counted from the first task.
+fn todo_line(rig: &Rig, n: usize) -> String {
+    rig.read("todo.md").lines().nth(n + 2).unwrap().to_string()
+}
+
+#[test]
+fn the_date_cell_sets_today_tomorrow_and_a_week() {
+    let mut rig = Rig::new("due");
+    // "Renew passport" is overdue. A click on its date opens the quick dates.
+    rig.click(835.0, row_y(0));
+    rig.shot("menu");
+    // "Tomorrow".
+    rig.click(850.0, 214.0);
+    rig.shot("tomorrow");
+    let line = "- [ ] Renew passport #personal P1 due:2026-12-29 created:2026-12-01 id:1 [notes](context/1-renew-passport.md)";
+    assert_eq!(todo_line(&rig, 0), line);
+    // The task moved down the list, below the one due today.
+    assert_eq!(rig.app.shown()[..2], ["Book flights for the offsite", "Renew passport"]);
+
+    // The last task has no date. Its row shows "Set" under the pointer.
+    assert_eq!(rig.app.shown()[5], "Write the launch blog post");
+    rig.click(830.0, row_y(5));
+    rig.shot("no-date");
+    // "1 week".
+    rig.click(850.0, 422.0);
+    assert_eq!(todo_line(&rig, 4), "- [ ] Write the launch blog post #work #writing P3 due:2027-01-04 created:2026-12-21 id:5");
+
+    // A task due today can lose its date: "No date", at the end of the menu.
+    rig.click(835.0, row_y(0));
+    rig.shot("due-today");
+    rig.click(850.0, 307.0);
+    assert_eq!(todo_line(&rig, 1), "- [ ] Book flights for the offsite #travel #work P0 created:2026-12-10 id:2");
+    // And get it back: "Today".
+    assert_eq!(rig.app.shown()[5], "Book flights for the offsite");
+    rig.click(830.0, row_y(5));
+    rig.click(850.0, 366.0);
+    assert_eq!(todo_line(&rig, 1), "- [ ] Book flights for the offsite #travel #work P0 due:2026-12-28 created:2026-12-10 id:2");
+}
+
+#[test]
+fn the_date_menu_leads_to_the_date_picker() {
+    let mut rig = Rig::new("due-pick");
+    rig.click(835.0, row_y(1));
+    // "Pick a date" opens the edit sheet, which has the calendar.
+    rig.click(850.0, 315.0);
+    rig.shot("sheet");
+    assert_eq!(rig.app.typed().2, Some("Book flights for the offsite"));
+    assert_eq!(rig.read("todo.md"), TODO);
+}
+
+#[test]
+fn the_right_click_menu_sets_a_due_date() {
+    let mut rig = Rig::new("due-menu");
+    rig.right_click(200.0, row_y(3));
+    // "Due" opens the quick dates beside the menu.
+    rig.ctx.input.pointer = Some((258.0, 334.0));
+    rig.settle();
+    rig.settle();
+    rig.shot("submenu");
+    // "Today".
+    rig.click(450.0, 334.0);
+    rig.shot("today");
+    assert_eq!(todo_line(&rig, 2), "- [ ] Review Q1 roadmap draft #work P2 due:2026-12-28 created:2026-12-15 id:3");
+}
+
+#[test]
+fn the_edit_sheet_has_quick_dates() {
+    let mut rig = Rig::new("due-sheet");
+    rig.click(200.0, row_y(0));
+    rig.key(Key::Enter);
+    // "1 week", under the date.
+    rig.click(967.0, 274.0);
+    rig.shot("a-week");
+    rig.shortcut(Shortcut::command(Key::Enter));
+    let line = "- [ ] Renew passport #personal P1 due:2027-01-04 created:2026-12-01 id:1 [notes](context/1-renew-passport.md)";
+    assert_eq!(todo_line(&rig, 0), line);
+}
+
+#[test]
+fn a_click_on_a_tag_shows_only_that_tag() {
+    let mut rig = Rig::new("tag");
+    // "work" on the second task.
+    rig.click(568.0, row_y(1));
+    rig.shot("work");
+    let work = [
+        "Book flights for the offsite",
+        "Review Q1 roadmap draft",
+        "Fix the flaky deploy check",
+        "Write the launch blog post",
+    ];
+    assert_eq!(rig.app.shown(), work);
+    // The click chose a tag. It did not select or open the task.
+    assert_eq!(rig.app.typed().2, None);
+    // The search narrows what the tag left.
+    rig.shortcut(Shortcut::command('f'));
+    rig.type_text("flaky");
+    assert_eq!(rig.app.shown(), ["Fix the flaky deploy check"]);
+    rig.shortcut(Shortcut::command('a'));
+    rig.key(Key::Backspace);
+    assert_eq!(rig.app.shown(), work);
+    // The tag stays on in the other lists.
+    rig.shortcut(Shortcut::command('2'));
+    assert_eq!(rig.app.shown(), ["Ship the pricing page"]);
+    rig.shortcut(Shortcut::command('1'));
+    // A click on the tag again shows every task.
+    rig.click(568.0, row_y(0));
+    rig.shot("all");
+    assert_eq!(rig.app.shown().len(), 6);
+    assert_eq!(rig.read("todo.md"), TODO);
+}
+
+#[test]
+fn the_tags_menu_shows_one_tag_and_then_all() {
+    let mut rig = Rig::new("tags-menu");
+    rig.click(740.0, 28.0);
+    rig.shot("menu");
+    // "#personal".
+    rig.click(640.0, 131.0);
+    rig.shot("personal");
+    assert_eq!(rig.app.shown(), ["Renew passport", "Call the dentist"]);
+    // No task in the archive list has the tag "eng". The list says so.
+    rig.shortcut(Shortcut::command('3'));
+    assert_eq!(rig.app.shown(), ["Learn to juggle"]);
+    // The cross beside the tag shows every tag again.
+    rig.click(764.0, 28.0);
+    rig.shot("cleared");
+    assert_eq!(rig.app.shown().len(), 2);
+}
+
+#[test]
+fn a_tag_that_no_task_has_says_so() {
+    let mut rig = Rig::new("tag-empty");
+    // "eng" on "Fix the flaky deploy check".
+    rig.click(562.0, row_y(4));
+    assert_eq!(rig.app.shown(), ["Fix the flaky deploy check"]);
+    rig.shortcut(Shortcut::command('2'));
+    rig.shot("none");
+    assert!(rig.app.shown().is_empty());
+    // The menu still lists the tag, so it can be turned off there.
+    rig.click(700.0, 28.0);
+    rig.shot("menu");
+    rig.click(700.0, 103.0);
+    rig.shot("off");
+    assert_eq!(rig.app.shown().len(), 2);
+}
+
+#[test]
+fn command_backspace_deletes_a_word() {
+    let mut rig = Rig::new("word");
+    rig.shortcut(Shortcut::command('n'));
+    rig.type_text("Book flights #travel");
+    rig.shortcut(Shortcut::command(Key::Backspace));
+    assert_eq!(rig.app.typed().0, "Book flights #");
+    // Option Backspace does the same, as in other Mac apps.
+    rig.shortcut(Shortcut::new(Key::Backspace).alt());
+    assert_eq!(rig.app.typed().0, "Book ");
+    // A plain Backspace is still one character.
+    rig.key(Key::Backspace);
+    assert_eq!(rig.app.typed().0, "Book");
+    // With a selection, the selection goes.
+    rig.type_text(" a room");
+    rig.shortcut(Shortcut::command('a'));
+    rig.shortcut(Shortcut::command(Key::Backspace));
+    assert_eq!(rig.app.typed().0, "");
+
+    // The search field, which narrows the list as its text changes.
+    rig.shortcut(Shortcut::command('f'));
+    rig.type_text("deploy zzz");
+    assert!(rig.app.shown().is_empty());
+    rig.shortcut(Shortcut::command(Key::Backspace));
+    assert_eq!(rig.app.typed().1, "deploy ");
+    assert_eq!(rig.app.shown(), ["Fix the flaky deploy check"]);
+
+    // The title in the edit sheet.
+    rig.click(200.0, row_y(0));
+    rig.key(Key::Enter);
+    rig.shortcut(Shortcut::command(Key::Backspace));
+    rig.shot("title");
+    assert_eq!(rig.app.typed().2, Some("Fix the flaky deploy "));
+    assert_eq!(rig.read("todo.md"), TODO);
+    assert_eq!(rig.read("archive.md"), ARCHIVE);
+}
+
+#[test]
+fn a_word_starts_after_spaces_and_punctuation() {
+    use crate::app::word_start;
+    fn start(text: &str) -> &str {
+        &text[..word_start(text, text.len())]
+    }
+    assert_eq!(start("Book flights"), "Book ");
+    assert_eq!(start("Book flights  "), "Book ");
+    assert_eq!(start("due:fri"), "due:");
+    assert_eq!(start("Book #"), "");
+    assert_eq!(start("don't"), "");
+    assert_eq!(start("final_v7"), "");
+    assert_eq!(start("one\ntwo\n"), "one\n");
+    assert_eq!(start("café crème"), "café ");
+    assert_eq!(start(""), "");
+    // From the middle of a word, only what is before the caret goes.
+    assert_eq!(word_start("Book flights", 8), 5);
 }

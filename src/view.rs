@@ -44,6 +44,37 @@ pub fn matches(item: &Item, query: &str) -> bool {
     })
 }
 
+/// Whether two tags are the same tag. Case does not count, so `#Work` is `#work`.
+pub fn same_tag(a: &str, b: &str) -> bool {
+    a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
+}
+
+/// Whether a task has `tag`, given without its `#`.
+pub fn has_tag(item: &Item, tag: &str) -> bool {
+    item.task.tags.iter().any(|t| same_tag(t, tag))
+}
+
+/// The tags of `items` and how many tasks have each, in the order of the alphabet. A tag is
+/// spelled as the first task that has it spells it.
+pub fn tag_counts(items: &[Item]) -> Vec<(String, usize)> {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for item in items {
+        let tags = &item.task.tags;
+        for (n, tag) in tags.iter().enumerate() {
+            // A tag written twice on one task counts once.
+            if tags[..n].iter().any(|earlier| same_tag(earlier, tag)) {
+                continue;
+            }
+            match counts.iter_mut().find(|(known, _)| same_tag(known, tag)) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((tag, 1)),
+            }
+        }
+    }
+    counts.sort_by_cached_key(|(tag, _)| tag.to_lowercase());
+    counts.into_iter().map(|(tag, count)| (tag.to_string(), count)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,5 +126,28 @@ mod tests {
         for query in ["hotel", "#book", "book hotel"] {
             assert!(!matches(&task, query), "{query:?}");
         }
+    }
+
+    #[test]
+    fn a_tag_is_the_same_in_any_case() {
+        let task = item("- [ ] Book flights #travel #Work");
+        assert!(has_tag(&task, "work"));
+        assert!(has_tag(&task, "TRAVEL"));
+        // The whole tag, not its start.
+        assert!(!has_tag(&task, "trav"));
+        assert!(!has_tag(&task, "home"));
+    }
+
+    #[test]
+    fn tags_are_counted_once_a_task_and_listed_by_name() {
+        let items = [
+            item("- [ ] one #work #Eng"),
+            item("- [ ] two #eng #design #eng"),
+            item("- [ ] three #Work"),
+            item("- [ ] four"),
+        ];
+        let counts = tag_counts(&items);
+        let shown: Vec<(&str, usize)> = counts.iter().map(|(tag, count)| (tag.as_str(), *count)).collect();
+        assert_eq!(shown, [("design", 1), ("Eng", 2), ("work", 2)]);
     }
 }

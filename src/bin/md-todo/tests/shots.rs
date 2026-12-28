@@ -235,6 +235,20 @@ fn screenshots() {
     rig.settle();
     save(&rig, &out.join("edit.png"), false);
 
+    // The quick due dates, open on an overdue task, with the pointer on "1 week".
+    let mut rig = demo("shot-dates", Theme::light(), |_| {});
+    rig.click(835.0, row_y(1));
+    rig.ctx.input.pointer = Some((850.0, row_y(1) + 90.0));
+    rig.settle();
+    save(&rig, &out.join("dates.png"), false);
+
+    // One tag, after a click on "eng" in the first row.
+    let mut rig = demo("shot-tags", Theme::light(), |_| {});
+    rig.click(520.0, row_y(0));
+    rig.ctx.input.pointer = None;
+    rig.settle();
+    save(&rig, &out.join("tags.png"), false);
+
     // The same list in dark mode, as the window opens.
     let rig = demo("shot-dark", Theme::dark(), |_| {});
     save(&rig, &out.join("dark.png"), true);
