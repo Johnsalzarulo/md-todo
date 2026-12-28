@@ -7,6 +7,8 @@ on the same files at the same time:
 - A command line tool called `todo`, made for scripts and AI agents.
 - Any text editor.
 
+![The Todo window with a list of tasks](docs/screenshots/todo.png)
+
 ## The folder
 
 Everything is in `~/_todos`:
@@ -72,6 +74,20 @@ cargo install --path .
 
 The window reloads when the files change. Edit `todo.md` in your editor, or let an agent run
 `todo add`, and the window shows it within a moment.
+
+The edit sheet. Notes are plain markdown, so you and your agents can both write in them.
+
+![The edit sheet, open on a task with notes](docs/screenshots/edit.png)
+
+The Problems view, after some careless hand edits.
+
+![The Problems view with four problems and a fix button for each](docs/screenshots/problems.png)
+
+Done, and dark mode. The window follows your Mac's appearance.
+
+| | |
+| --- | --- |
+| ![The Done list](docs/screenshots/done.png) | ![The Todo list in dark mode](docs/screenshots/dark.png) |
 
 | Keys | What they do |
 | --- | --- |
@@ -141,7 +157,15 @@ MD_TODO_SHOTS=/tmp/shots cargo test --bin md-todo
 To time the window with 10,000 tasks:
 
 ```bash
-cargo test --release --bin md-todo -- --ignored --nocapture
+cargo test --release --bin md-todo ten_thousand -- --ignored --nocapture
+```
+
+The pictures in this README are drawn the same way. They are the real window, drawn in
+memory on a folder of made up tasks, with a Mac window frame painted around it. To redraw
+them after the window changes:
+
+```bash
+scripts/screenshots.sh
 ```
 
 ## The code
@@ -157,6 +181,7 @@ src/bin/todo.rs         the command line tool
 src/bin/md-todo/        the window
 scripts/bundle.sh       builds Todo.app
 scripts/icon.py         draws the app icon
+scripts/screenshots.sh  redraws the pictures in docs/screenshots
 ```
 
 The library never touches the window code. The window and the tool are thin layers over it.

@@ -1356,6 +1356,7 @@ dependencies = [
  "chrono",
  "clap",
  "cpui",
+ "miniz_oxide",
  "serde_json",
 ]
 

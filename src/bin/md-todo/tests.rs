@@ -3,9 +3,10 @@
 //!
 //! Set `MD_TODO_SHOTS` to a folder to also save a picture of the window at each `shot`.
 
+mod shots;
+
 use std::fs;
-use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use cpui::{Context, Key, Offscreen, Shortcut, Theme};
@@ -70,22 +71,27 @@ impl Rig {
     }
 
     fn with(name: &'static str, seed: impl FnOnce(&Seed)) -> Rig {
+        let theme = match std::env::var_os("MD_TODO_DARK") {
+            Some(_) => Theme::dark(),
+            None => Theme::light(),
+        };
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+        Rig::build(name, theme, 1.0, today, seed)
+    }
+
+    /// A window drawn with `theme` at `scale` pixels to the point, on a day taken as today.
+    fn build(name: &'static str, mut theme: Theme, scale: f32, today: chrono::NaiveDate, seed: impl FnOnce(&Seed)) -> Rig {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let folder = format!("md-todo-ui-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
         let dir = std::env::temp_dir().join(folder);
         let _ = fs::remove_dir_all(&dir);
-        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
         let store = Store::open(&dir).unwrap().with_today(today);
         seed(&Seed(dir));
         // Motion is off, so one frame shows a dialog fully open.
-        let mut theme = match std::env::var_os("MD_TODO_DARK") {
-            Some(_) => Theme::dark(),
-            None => Theme::light(),
-        };
         theme.motion = 0.0;
         let mut rig = Rig {
             ctx: Context::new(theme),
-            target: Offscreen::new(WIDTH, HEIGHT, 1.0).unwrap(),
+            target: Offscreen::new(WIDTH, HEIGHT, scale).unwrap(),
             app: TodoApp::new(store.clone()).without_watcher(),
             store,
             shots: 0,
@@ -161,27 +167,60 @@ impl Rig {
             return;
         };
         self.shots += 1;
-        let path = PathBuf::from(folder).join(format!("{}-{}-{what}.bmp", self.name, self.shots));
+        let path = PathBuf::from(folder).join(format!("{}-{}-{what}.png", self.name, self.shots));
         let snapshot = self.target.snapshot();
-        let size = snapshot.width * snapshot.height * 4;
-        let mut out = Vec::with_capacity(54 + size as usize);
-        out.extend_from_slice(b"BM");
-        out.extend_from_slice(&(54 + size).to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&54u32.to_le_bytes());
-        out.extend_from_slice(&40u32.to_le_bytes());
-        out.extend_from_slice(&(snapshot.width as i32).to_le_bytes());
-        out.extend_from_slice(&(-(snapshot.height as i32)).to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&32u16.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes());
-        out.extend_from_slice(&[0; 16]);
-        for pixel in &snapshot.pixels {
-            out.extend_from_slice(&pixel.to_le_bytes());
-        }
-        fs::File::create(path).unwrap().write_all(&out).unwrap();
+        let opaque: Vec<u32> = snapshot.pixels.iter().map(|pixel| pixel | 0xff00_0000).collect();
+        write_png(&path, snapshot.width, snapshot.height, &opaque);
     }
+}
+
+/// Writes a PNG file. A pixel is `0xAARRGGBB`, its color not multiplied by its alpha.
+fn write_png(path: &Path, width: u32, height: u32, pixels: &[u32]) {
+    let stride = width as usize * 4;
+    let rgba = |row: &[u32]| -> Vec<u8> {
+        row.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, (p >> 24) as u8]).collect()
+    };
+    // Each row is stored as it is, as its difference from the pixel to the left, or from the
+    // row above: whichever leaves the smallest numbers, which then pack best.
+    let mut data = Vec::with_capacity((stride + 1) * height as usize);
+    let mut above = vec![0u8; stride];
+    for row in pixels.chunks(width as usize) {
+        let row = rgba(row);
+        let left: Vec<u8> = (0..stride).map(|i| row[i].wrapping_sub(if i < 4 { 0 } else { row[i - 4] })).collect();
+        let up: Vec<u8> = (0..stride).map(|i| row[i].wrapping_sub(above[i])).collect();
+        let weight = |bytes: &[u8]| bytes.iter().map(|&b| u64::from((b as i8).unsigned_abs())).sum::<u64>();
+        let choices = [(0u8, &row), (1, &left), (2, &up)];
+        let (filter, bytes) = choices.into_iter().min_by_key(|(_, bytes)| weight(bytes)).unwrap();
+        data.push(filter);
+        data.extend_from_slice(bytes);
+        above = row;
+    }
+    let packed = miniz_oxide::deflate::compress_to_vec_zlib(&data, 9);
+
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8; 4], body: &[u8]| {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        let mut crc = !0u32;
+        for &byte in &out[start..] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+            }
+        }
+        out.extend_from_slice(&(!crc).to_be_bytes());
+    };
+    let mut header = Vec::new();
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    // 8 bits a channel, color with alpha.
+    header.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(b"IHDR", &header);
+    chunk(b"IDAT", &packed);
+    chunk(b"IEND", &[]);
+    fs::write(path, out).unwrap();
 }
 
 impl Drop for Rig {
@@ -480,10 +519,10 @@ fn arrow_keys_move_the_selection() {
 fn the_row_buttons_edit_and_archive() {
     let mut rig = Rig::new("row-buttons");
     // The archive button of the row under the pointer.
-    rig.click(967.0, row_y(2));
+    rig.click(981.0, row_y(2));
     assert_eq!(rig.titles(md_todo::List::Archive).last().unwrap(), "Call the dentist");
     // The edit button opens the sheet for its row.
-    rig.click(941.0, row_y(0));
+    rig.click(955.0, row_y(0));
     rig.shot("sheet");
     rig.shortcut(Shortcut::command('a'));
     rig.type_text("Renewed");

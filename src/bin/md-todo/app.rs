@@ -77,6 +77,8 @@ enum Action {
 
 pub struct TodoApp {
     store: Store,
+    /// The folder as the footer shows it, with the home folder written as `~`.
+    folder: String,
     snapshot: Snapshot,
     issues: Vec<Issue>,
     view: View,
@@ -102,8 +104,15 @@ pub struct TodoApp {
 
 impl TodoApp {
     pub fn new(store: Store) -> TodoApp {
+        let folder = store.dir().display().to_string();
+        let home = std::env::home_dir().map(|home| home.display().to_string());
+        let folder = match home.as_deref().and_then(|home| folder.strip_prefix(home)) {
+            Some(rest) => format!("~{rest}"),
+            None => folder,
+        };
         let mut app = TodoApp {
             today: store.today(),
+            folder,
             store,
             snapshot: Snapshot::default(),
             issues: Vec::new(),
@@ -130,6 +139,13 @@ impl TodoApp {
     pub fn without_watcher(mut self) -> TodoApp {
         self.watching = true;
         self
+    }
+
+    /// Shows another folder name in the footer. For pictures, which are drawn on a
+    /// throwaway folder.
+    #[cfg(test)]
+    pub fn show_folder_as(&mut self, folder: &str) {
+        self.folder = folder.to_string();
     }
 
     /// Says that the files changed, as the watcher thread does.
@@ -372,7 +388,6 @@ impl TodoApp {
             .table(&columns, rows.len())
             .h_fill()
             .row_height(36)
-            .scrollbar_gutter()
             .selected(&mut self.selected)
             .sort(&mut self.sort)
             .show(|row, i| {
@@ -513,13 +528,7 @@ impl TodoApp {
 
     fn footer(&mut self, ui: &mut Ui<'_>, action: &mut Option<Action>) {
         ui.row().w_fill().gap(12).items_center().children(|ui| {
-            let folder = self.store.dir().display().to_string();
-            let home = std::env::home_dir().map(|home| home.display().to_string());
-            let shown = match home.as_deref().and_then(|home| folder.strip_prefix(home)) {
-                Some(rest) => format!("~{rest}"),
-                None => folder,
-            };
-            if ui.button(shown).link().small().tooltip("Open the folder").clicked() {
+            if ui.button(&self.folder).link().small().tooltip("Open the folder").clicked() {
                 *action = Some(Action::OpenFolder);
             }
             ui.spacer();
